@@ -30,6 +30,16 @@ export function classifyAttachmentBytes(kind: string, fileName: string, bytes: B
       return { mimeType: "image/gif", extension: "gif" };
     throw new UnsupportedAttachment();
   }
+  // V1 accepts ISO BMFF MP4, not arbitrary video/HTML or QuickTime files.
+  // Validate the leading ftyp box and allow only recognized MP4 brands.
+  if (kind === "video") {
+    if (bytes.length < 24 || bytes.toString("ascii", 4, 8) !== "ftyp") throw new UnsupportedAttachment();
+    const boxSize = bytes.readUInt32BE(0);
+    const brands = ["isom", "iso2", "iso5", "iso6", "mp41", "mp42", "avc1", "M4V "];
+    if (boxSize < 16 || boxSize > bytes.length || boxSize > 256 || boxSize % 4 !== 0 ||
+        !brands.includes(bytes.toString("ascii", 8, 12))) throw new UnsupportedAttachment();
+    return { mimeType: "video/mp4", extension: "mp4" };
+  }
   if (kind !== "document") throw new UnsupportedAttachment();
   const extension = fileName.split(".").pop()?.toLowerCase() || "";
   if (bytes.toString("ascii", 0, 5) === "%PDF-") return { mimeType: "application/octet-stream", extension: "pdf" };
