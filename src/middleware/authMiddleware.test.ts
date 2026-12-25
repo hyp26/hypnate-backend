@@ -177,6 +177,8 @@ describe("verifyToken existing authentication behavior preserved", () => {
     assert.equal(r.allowed, false);
     assert.equal(r.status, 401);
     assert.equal(r.body.message, "Authentication required");
+    assert.equal(r.body.code, "ACCESS_TOKEN_MISSING");
+    assert.equal(r.loadCalls, 0);
   });
 
   it("rejects an invalid token", async () => {
@@ -184,6 +186,7 @@ describe("verifyToken existing authentication behavior preserved", () => {
     assert.equal(r.allowed, false);
     assert.equal(r.status, 401);
     assert.equal(r.body.message, "Invalid or expired authentication token");
+    assert.equal(r.body.code, "ACCESS_TOKEN_INVALID");
   });
 
   it("rejects an expired token even for an active seller", async () => {
@@ -195,6 +198,8 @@ describe("verifyToken existing authentication behavior preserved", () => {
     const r = await runVerify(expired, { status: "ACTIVE" });
     assert.equal(r.allowed, false);
     assert.equal(r.status, 401);
+    assert.equal(r.body.code, "TOKEN_EXPIRED");
+    assert.equal(r.loadCalls, 0);
   });
 
   it("rejects a token with a non-numeric id", async () => {
@@ -207,5 +212,6 @@ describe("verifyToken existing authentication behavior preserved", () => {
     assert.equal(r.allowed, false);
     assert.equal(r.status, 401);
     assert.equal(r.body.message, "Invalid authentication token");
+    assert.equal(r.body.code, "ACCESS_TOKEN_INVALID");
   });
 });
