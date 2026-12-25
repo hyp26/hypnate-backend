@@ -63,6 +63,7 @@ function makeResponse() {
 type TelegramMockOptions = {
   webhookOk?: boolean;
   getMeOk?: boolean;
+  webhookUrl?: string;
   postError?: Error;
   beforeGet?: () => void;
   beforePost?: (url: string, body: any) => Promise<void>;
@@ -78,6 +79,9 @@ function mockTelegramApi(
 
   axios.get = async (url: string) => {
     options.beforeGet?.();
+    if (url.endsWith("/getWebhookInfo")) {
+      return { data: { ok: true, result: { url: options.webhookUrl ?? "" } } };
+    }
     const tokenBotId = Number(/\/bot(\d+):/.exec(url)?.[1]);
     const botId =
       Number.isSafeInteger(tokenBotId) && tokenBotId > 0
@@ -846,3 +850,233 @@ dbTest(
     }
   }
 );
+
+
+dbTest("two sellers cannot register the same Telegram bot, including a retained inactive reservation", async () => {
+  const first = await createSeller();
+  const second = await createSeller();
+  const api = mockTelegramApi(123456, { webhookOk: false });
+  try {
+    const a = makeResponse();
+    const b = makeResponse();
+    await Promise.all([
+      controller.connectTelegram(makeRequest(first.id, "123456:first-token"), a),
+      controller.connectTelegram(makeRequest(second.id, "123456:second-token"), b),
+    ]);
+    assert.deepEqual([a.statusCode, b.statusCode].sort(), [409, 502]);
+    assert.equal(api.webhookCalls.length, 1);
+    const rows = await prisma.channelConnection.findMany({
+      where: { sellerId: { in: [first.id, second.id] }, platform: "TELEGRAM" },
+    });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].isActive, false);
+  } finally {
+    api.restore();
+    await cleanupSeller(first.id);
+    await cleanupSeller(second.id);
+  }
+});
+
+dbTest("status is seller-scoped and excludes tokens, secrets and webhook URL", async () => {
+  const seller = await createSeller();
+  const other = await createSeller();
+  const api = mockTelegramApi(123456);
+  try {
+    await controller.connectTelegram(makeRequest(seller.id, "123456:private-token"), makeResponse());
+    const status = makeResponse();
+    await controller.getTelegramStatus(makeRequest(seller.id, ""), status);
+    assert.equal(status.statusCode, 200);
+    assert.equal(status.body.connected, true);
+    assert.equal(status.body.botUsername, "hypnate_test_bot");
+    assert.equal(status.body.connectionStatus, "ACTIVE");
+    for (const field of ["accessToken", "webhookSecret", "webhookUrl", "metadata"]) {
+      assert.equal(Object.prototype.hasOwnProperty.call(status.body, field), false);
+    }
+    assert.ok(!JSON.stringify(status.body).includes("private-token"));
+    const otherStatus = makeResponse();
+    await controller.getTelegramStatus(makeRequest(other.id, ""), otherStatus);
+    assert.equal(otherStatus.body.connected, false);
+    assert.equal(otherStatus.body.connectionStatus, "NOT_CONNECTED");
+    const unauthorized = makeResponse();
+    await controller.getTelegramStatus({ user: {} }, unauthorized);
+    assert.equal(unauthorized.statusCode, 401);
+  } finally {
+    api.restore();
+    await cleanupSeller(seller.id);
+    await cleanupSeller(other.id);
+  }
+});
+
+dbTest("revalidation checks the real webhook URL and marks a misdirected bot inactive", async () => {
+  const seller = await createSeller();
+  const api = mockTelegramApi(123456);
+  try {
+    const connected = makeResponse();
+    await controller.connectTelegram(makeRequest(seller.id, "123456:test-token"), connected);
+    assert.equal(connected.statusCode, 200);
+    api.options.webhookUrl = connected.body.webhookUrl;
+    const verified = makeResponse();
+    await controller.validateTelegramConnection(makeRequest(seller.id, ""), verified);
+    assert.equal(verified.statusCode, 200);
+    assert.equal(verified.body.valid, true);
+    api.options.webhookUrl = "https://elsewhere.example/webhook";
+    const invalid = makeResponse();
+    await controller.validateTelegramConnection(makeRequest(seller.id, ""), invalid);
+    assert.equal(invalid.statusCode, 409);
+    const status = makeResponse();
+    await controller.getTelegramStatus(makeRequest(seller.id, ""), status);
+    assert.equal(status.body.connectionStatus, "RECONNECT_REQUIRED");
+    assert.equal(status.body.connected, false);
+  } finally {
+    api.restore();
+    await cleanupSeller(seller.id);
+  }
+});
+
+dbTest("disconnect is durable, retryable, and retains the same bot identity for reconnect", async () => {
+  const seller = await createSeller();
+  const api = mockTelegramApi(123456);
+  try {
+    const connected = makeResponse();
+    await controller.connectTelegram(makeRequest(seller.id, "123456:test-token"), connected);
+    assert.equal(connected.statusCode, 200);
+    api.options.webhookUrl = connected.body.webhookUrl;
+    const original = await prisma.channelConnection.findFirst({ where: { sellerId: seller.id, platform: "TELEGRAM" } });
+    api.options.postError = new Error("provider unreachable");
+    const failed = makeResponse();
+    await controller.disconnectTelegram(makeRequest(seller.id, ""), failed);
+    assert.equal(failed.statusCode, 502);
+    let row = await prisma.channelConnection.findUnique({ where: { id: original.id } });
+    assert.equal(row.isActive, false);
+    assert.ok(row.accessToken);
+    api.options.postError = undefined;
+    const disconnected = makeResponse();
+    await controller.disconnectTelegram(makeRequest(seller.id, ""), disconnected);
+    assert.equal(disconnected.statusCode, 200);
+    assert.equal(disconnected.body.connectionStatus, "DISCONNECTED");
+    row = await prisma.channelConnection.findUnique({ where: { id: original.id } });
+    assert.equal(row.externalAccountId, "123456");
+    assert.equal(row.accessToken, null);
+    assert.equal(row.webhookSecret, null);
+    assert.equal(row.webhookUrl, null);
+    assert.equal(api.webhookCalls.filter(call => call.url.endsWith("/deleteWebhook")).length, 2);
+    const repeated = makeResponse();
+    await controller.disconnectTelegram(makeRequest(seller.id, ""), repeated);
+    assert.equal(repeated.statusCode, 200);
+    assert.equal(api.webhookCalls.filter(call => call.url.endsWith("/deleteWebhook")).length, 2);
+    const reconnected = makeResponse();
+    await controller.connectTelegram(makeRequest(seller.id, "123456:new-token"), reconnected);
+    assert.equal(reconnected.statusCode, 200);
+    row = await prisma.channelConnection.findUnique({ where: { id: original.id } });
+    assert.equal(row.isActive, true);
+    assert.equal(row.externalAccountId, "123456");
+  } finally {
+    api.restore();
+    await cleanupSeller(seller.id);
+  }
+});
+
+dbTest("disconnect never deletes an unrelated external webhook", async () => {
+  const seller = await createSeller();
+  const api = mockTelegramApi(123456, { webhookUrl: "https://other.example/bot" });
+  try {
+    await controller.connectTelegram(makeRequest(seller.id, "123456:test-token"), makeResponse());
+    const response = makeResponse();
+    await controller.disconnectTelegram(makeRequest(seller.id, ""), response);
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.body.connected, false);
+    assert.equal(api.webhookCalls.filter(call => call.url.endsWith("/deleteWebhook")).length, 0);
+  } finally {
+    api.restore();
+    await cleanupSeller(seller.id);
+  }
+});
+
+dbTest("canonical webhook receives once and the Conversations send path records the Telegram provider ID", async () => {
+  const seller = await createSeller();
+  const api = mockTelegramApi(123456);
+  const express = require("express");
+  const router = require("../routes/webhook/telegram").default;
+  const app = express();
+  app.use(express.json());
+  app.use("/api/webhooks/telegram", router);
+  const server = app.listen(0, "127.0.0.1");
+  try {
+    await new Promise<void>((resolve, reject) => {
+      if (server.listening) resolve();
+      else {
+        server.once("listening", resolve);
+        server.once("error", reject);
+      }
+    });
+    const response = makeResponse();
+    await controller.connectTelegram(makeRequest(seller.id, "123456:test-token"), response);
+    assert.equal(response.statusCode, 200);
+    const registered = api.webhookCalls[0];
+    assert.deepEqual(registered.body.allowed_updates, ["message", "edited_message"]);
+    const port = (server.address() as { port: number }).port;
+    const callback = `http://127.0.0.1:${port}${new URL(registered.body.url).pathname}`;
+    const update = {
+      update_id: 987654,
+      message: {
+        message_id: 1, chat: { id: 456789, type: "private" },
+        from: { id: 456789, first_name: "Test Customer", is_bot: false },
+        date: Math.floor(Date.now() / 1000), text: "Hello Hypnate",
+      },
+    };
+    const post = (secret?: string) => fetch(callback, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(secret ? { "X-Telegram-Bot-Api-Secret-Token": secret } : {}) },
+      body: JSON.stringify(update),
+    });
+    assert.equal((await post()).status, 401);
+    assert.equal((await post("wrong-secret")).status, 401);
+    assert.equal((await post(registered.body.secret_token)).status, 200);
+    assert.equal((await post(registered.body.secret_token)).status, 200);
+    const conversation = await prisma.conversation.findFirst({ where: { sellerId: seller.id, platform: "TELEGRAM" } });
+    assert.ok(conversation);
+    assert.equal(conversation.unreadCount, 1);
+    const messages = await prisma.message.findMany({ where: { conversationId: conversation.id } });
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].text, "Hello Hypnate");
+
+    // Exercise the actual Conversations API handler (not the old standalone
+    // Telegram send handler). The HTTP provider is still stubbed.
+    const conversationController = require("./conversation.controller");
+    let outboundCalls = 0;
+    axios.post = async (url: string, body: any) => {
+      assert.ok(url.endsWith("/sendMessage"));
+      assert.equal(body.chat_id, "456789");
+      assert.equal(body.text, "Hello customer");
+      outboundCalls += 1;
+      return { data: { ok: true, result: { message_id: 2 } } };
+    };
+    const sendReq = {
+      user: { sellerId: seller.id },
+      params: { id: String(conversation.id) },
+      body: { text: "Hello customer" },
+      app: { get: () => undefined },
+    };
+    const sendRes = makeResponse();
+    await conversationController.sendMessage(sendReq, sendRes, (error: unknown) => { throw error; });
+    assert.equal(sendRes.statusCode, 200);
+    assert.equal(sendRes.body.externalMessageId, "2");
+    assert.equal(outboundCalls, 1);
+    const outbound = await prisma.message.findFirst({
+      where: { conversationId: conversation.id, direction: "OUTBOUND" },
+    });
+    assert.equal(outbound.externalMessageId, "2");
+    axios.post = async () => ({ data: { ok: false } });
+    const failedSend = makeResponse();
+    await conversationController.sendMessage(sendReq, failedSend, (error: unknown) => { throw error; });
+    assert.equal(failedSend.statusCode, 502);
+    assert.equal(await prisma.message.count({ where: { conversationId: conversation.id, direction: "OUTBOUND" } }), 1);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    api.restore();
+    await prisma.telegramWebhookUpdate.deleteMany({ where: { sellerId: seller.id } });
+    await prisma.conversation.deleteMany({ where: { sellerId: seller.id } });
+    await cleanupSeller(seller.id);
+  }
+});

@@ -31,15 +31,22 @@ export const sendTelegramMessage = async (
   const botToken =
     await getBotToken(sellerId);
 
-  const response = await axios.post(
-    `https://api.telegram.org/bot${botToken}/sendMessage`,
-    {
-      chat_id: chatId,
-      text,
+  try {
+    const response = await axios.post(
+      `https://api.telegram.org/bot${botToken}/sendMessage`,
+      { chat_id: chatId, text },
+      { timeout: 10_000 }
+    );
+    if (response.data?.ok !== true ||
+        !Number.isSafeInteger(response.data?.result?.message_id)) {
+      throw new Error("Telegram did not confirm message delivery");
     }
-  );
-
-  return response.data;
+    return response.data;
+  } catch {
+    // Axios errors include the token-bearing URL. Never propagate them to
+    // controllers which may log the error object.
+    throw new Error("Telegram message delivery failed");
+  }
 };
 
 export const setTelegramWebhook = async (

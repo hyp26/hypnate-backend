@@ -1,0 +1,70 @@
+name: Telegram integration checks
+on:
+  push:
+    branches: [feat/telegram-complete-lifecycle]
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'prisma/**'
+      - 'package*.json'
+      - '.github/workflows/telegram-integration.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  telegram:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: telegram_test
+          POSTGRES_PASSWORD: telegram_test_local_only
+          POSTGRES_DB: telegram_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U telegram_test -d telegram_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgresql://telegram_test:telegram_test_local_only@127.0.0.1:5432/telegram_test?schema=public
+      TEST_DATABASE_URL: postgresql://telegram_test:telegram_test_local_only@127.0.0.1:5432/telegram_test?schema=public
+      JWT_SECRET: local_test_jwt_secret_12345678901234567890
+      REFRESH_SECRET: local_test_refresh_secret_12345678901234567890
+      ENCRYPTION_KEY: local_test_encryption_key_12345678901234567890
+      INTERNAL_API_KEY: local_test_internal_api_key_12345678901234567890
+      FRONTEND_URL: http://localhost:3000
+      RESEND_API_KEY: re_test_placeholder
+      CONTACT_NOTIFICATION_EMAIL: test@example.com
+      CONTACT_FROM_EMAIL: Hypnate Test <test@example.com>
+      META_APP_ID: test_meta_app_id
+      META_APP_SECRET: test_meta_app_secret
+      META_REDIRECT_URI: http://localhost:3000/auth/callback
+      WHATSAPP_VERIFY_TOKEN: local_test_whatsapp_verify_token
+      WEBHOOK_BASE_URL: http://localhost:4000
+      CLOUDINARY_CLOUD_NAME: test-cloud
+      CLOUDINARY_API_KEY: test-cloudinary-key
+      CLOUDINARY_API_SECRET: test-cloudinary-secret
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npx prisma generate
+      - run: npx prisma migrate deploy
+      - run: npm run build
+      - name: Telegram and WhatsApp regression tests
+        run: |
+          node --test --test-concurrency=1 \
+            dist/controllers/channel.controller.telegram.db.test.js \
+            dist/controllers/webhook/telegram/incoming.controller.test.js \
+            dist/controllers/webhook/telegram/incoming.controller.db.test.js \
+            dist/services/whatsappOwnership.service.test.js \
+            dist/services/whatsappOwnership.db.test.js \
+            dist/controllers/webhook/whatsapp/statusWebhookOwnership.db.test.js

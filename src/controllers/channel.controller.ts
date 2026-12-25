@@ -126,11 +126,9 @@ const redirectWithWhatsAppResult = (
    TELEGRAM CONNECTION
 ---------------------------------------------------- */
 
-/*
- * Replace the existing Telegram helper functions and connectTelegram
- * controller with this block. Leave all WhatsApp code below untouched.
- */
 const TELEGRAM_CONNECTION_LOCK_NAMESPACE = 0x54474c;
+// Separate namespace for the bot identity (a bot has only one webhook).
+const TELEGRAM_BOT_LOCK_NAMESPACE = 0x54474d;
 
 let telegramConnectionQueue: Promise<void> = Promise.resolve();
 
@@ -172,7 +170,8 @@ const withLocalTelegramConnectionQueue = async <T>(
  */
 const withTelegramConnectionLock = async <T>(
   sellerId: number,
-  operation: () => Promise<T>
+  operation: () => Promise<T>,
+  botId?: string
 ): Promise<T> =>
   withLocalTelegramConnectionQueue(() =>
     prisma.$transaction(
@@ -186,6 +185,14 @@ const withTelegramConnectionLock = async <T>(
             CAST(${sellerId} AS INTEGER)
           )
         `;
+        if (botId) {
+          await lockTx.$executeRaw`
+            SELECT pg_advisory_xact_lock(
+              CAST(${TELEGRAM_BOT_LOCK_NAMESPACE} AS INTEGER),
+              hashtext(${botId})
+            )
+          `;
+        }
         return operation();
       },
       { maxWait: 10_000, timeout: 30_000 }
@@ -195,6 +202,34 @@ const withTelegramConnectionLock = async <T>(
 const getTelegramBotIdFromToken = (botToken: string): string | null => {
   const match = /^(\d+):/.exec(botToken);
   return match?.[1] ?? null;
+};
+
+// Include inactive reservations: a failed setWebhook may have succeeded
+// remotely, and existing conversations must never be silently re-bound.
+const telegramBotClaimedElsewhere = async (
+  sellerId: number,
+  botId: string
+): Promise<boolean> => {
+  const candidates = await prisma.channelConnection.findMany({
+    where: {
+      sellerId: { not: sellerId },
+      platform: "TELEGRAM",
+      OR: [{ externalAccountId: botId }, { externalAccountId: null }],
+    },
+    select: { externalAccountId: true, accessToken: true },
+  });
+  for (const candidate of candidates) {
+    if (candidate.externalAccountId === botId) return true;
+    if (!candidate.accessToken) continue;
+    try {
+      const legacyId = getTelegramBotIdFromToken(decrypt(candidate.accessToken));
+      // Fail closed for an unreadable legacy credential.
+      if (!legacyId || legacyId === botId) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
 };
 
 const isPrismaUniqueConstraintError = (error: unknown): boolean =>
@@ -220,7 +255,12 @@ const registerTelegramWebhook = async (
   try {
     const response = await axios.post(
       `https://api.telegram.org/bot${botToken}/setWebhook`,
-      { url: webhookUrl, secret_token: webhookSecret },
+      {
+        url: webhookUrl,
+        secret_token: webhookSecret,
+        // Explicitly replace any previous subscription filter.
+        allowed_updates: ["message", "edited_message"],
+      },
       { timeout: 10_000 }
     );
     return response.data?.ok === true;
@@ -248,6 +288,10 @@ export const connectTelegram = async (
     }
 
     const normalizedBotToken = botToken.trim();
+    // Never interpolate an unrestricted string into a credential-bearing URL.
+    if (!/^\d+:[A-Za-z0-9_-]+$/.test(normalizedBotToken)) {
+      return res.status(400).json({ message: "Invalid Telegram bot token" });
+    }
     const configuredWebhookBaseUrl = ENV.WEBHOOK_BASE_URL;
 
     if (!configuredWebhookBaseUrl) {
@@ -296,7 +340,8 @@ export const connectTelegram = async (
       !botInfo?.ok ||
       typeof rawBotId !== "number" ||
       !Number.isSafeInteger(rawBotId) ||
-      rawBotId <= 0
+      rawBotId <= 0 ||
+      getTelegramBotIdFromToken(normalizedBotToken) !== String(rawBotId)
     ) {
       return res.status(400).json({
         message: "Invalid Telegram bot token",
@@ -308,6 +353,12 @@ export const connectTelegram = async (
     const result = await withTelegramConnectionLock(
       sellerId,
       async (): Promise<TelegramConnectResult> => {
+        if (await telegramBotClaimedElsewhere(sellerId, botId)) {
+          return {
+            status: 409,
+            body: { message: "This Telegram bot is already reserved by another seller or its ownership could not be verified." },
+          };
+        }
         // Re-read only after acquiring the lock. A request that waited for a
         // previous connection attempt must make its decision from fresh state.
         let existing = await prisma.channelConnection.findFirst({
@@ -384,6 +435,8 @@ export const connectTelegram = async (
             data: {
               accessToken: encrypt(normalizedBotToken),
               externalAccountId: botId,
+              name: botInfo?.result?.first_name ?? "Telegram Bot",
+              metadata: { botUsername: botInfo?.result?.username ?? null },
               webhookSecret:
                 connection.webhookSecret ?? encrypt(webhookSecret),
               webhookUrl,
@@ -444,6 +497,8 @@ export const connectTelegram = async (
               platform: "TELEGRAM",
               accessToken: encrypt(normalizedBotToken),
               externalAccountId: botId,
+              name: botInfo?.result?.first_name ?? "Telegram Bot",
+              metadata: { botUsername: botInfo?.result?.username ?? null },
               webhookSecret: encrypt(webhookSecret),
               webhookUrl,
               isActive: false,
@@ -506,7 +561,8 @@ export const connectTelegram = async (
             webhookUrl,
           },
         };
-      }
+      },
+      botId
     );
 
     // Send the HTTP response only after the advisory-lock transaction commits.
@@ -517,6 +573,193 @@ export const connectTelegram = async (
     return res.status(500).json({
       message: "Failed to connect Telegram",
     });
+  }
+};
+
+/* Read only public lifecycle fields; never return encrypted credentials,
+ * webhook secrets, provider payloads or token-bearing URLs. */
+const readTelegramConnection = (sellerId: number) =>
+  prisma.channelConnection.findUnique({
+    where: { sellerId_platform: { sellerId, platform: "TELEGRAM" } },
+  });
+
+type TelegramConnectionRow = Awaited<ReturnType<typeof readTelegramConnection>>;
+
+const telegramStatus = (connection: TelegramConnectionRow) => {
+  const connected = Boolean(
+    connection?.isActive && connection.accessToken && connection.webhookSecret
+  );
+  const metadata = connection?.metadata as { botUsername?: unknown } | null | undefined;
+  return {
+    connected,
+    connectionStatus: connected ? "ACTIVE"
+      : connection?.accessToken ? "RECONNECT_REQUIRED"
+      : connection ? "DISCONNECTED" : "NOT_CONNECTED",
+    botName: connection?.name ?? null,
+    botUsername: typeof metadata?.botUsername === "string" ? metadata.botUsername : null,
+    updatedAt: connection?.updatedAt ?? null,
+    hasReservation: Boolean(connection),
+  };
+};
+
+const telegramWebhookUrlForSeller = (sellerId: number) =>
+  `${ENV.WEBHOOK_BASE_URL.replace(/\/+$/, "")}/api/webhooks/telegram/${sellerId}`;
+
+const readTelegramWebhookUrl = async (botToken: string): Promise<string> => {
+  const response = await axios.get(
+    `https://api.telegram.org/bot${botToken}/getWebhookInfo`,
+    { timeout: 10_000 }
+  );
+  if (response.data?.ok !== true || typeof response.data?.result?.url !== "string") {
+    throw new Error("Telegram webhook status unavailable");
+  }
+  return response.data.result.url;
+};
+
+export const getTelegramStatus = async (req: Request, res: Response) => {
+  const sellerId = (req as AuthRequest).user?.sellerId;
+  if (!sellerId) return res.status(401).json({ message: "Unauthorized" });
+  try {
+    return res.json(telegramStatus(await readTelegramConnection(sellerId)));
+  } catch {
+    logger.error("Failed to read Telegram status");
+    return res.status(500).json({ message: "Could not read Telegram connection status" });
+  }
+};
+
+export const validateTelegramConnection = async (req: Request, res: Response) => {
+  const sellerId = (req as AuthRequest).user?.sellerId;
+  if (!sellerId) return res.status(401).json({ message: "Unauthorized" });
+  try {
+    const result = await withTelegramConnectionLock(sellerId, async (): Promise<TelegramConnectResult> => {
+      const connection = await readTelegramConnection(sellerId);
+      if (!connection?.accessToken || !connection.webhookSecret || !connection.isActive) {
+        return { status: 409, body: { message: "Connect Telegram before validating it." } };
+      }
+      let botToken: string;
+      try {
+        botToken = decrypt(connection.accessToken);
+        if (!decrypt(connection.webhookSecret)) throw new Error("Missing secret");
+      } catch {
+        await prisma.channelConnection.update({
+          where: { id: connection.id }, data: { isActive: false },
+        });
+        return { status: 409, body: { message: "Telegram credentials could not be verified. Contact support." } };
+      }
+      const botId = getTelegramBotIdFromToken(botToken);
+      if (!botId || !/^\d+:[A-Za-z0-9_-]+$/.test(botToken) ||
+          (connection.externalAccountId && connection.externalAccountId !== botId) ||
+          await telegramBotClaimedElsewhere(sellerId, botId)) {
+        await prisma.channelConnection.update({
+          where: { id: connection.id }, data: { isActive: false },
+        });
+        return { status: 409, body: { message: "Telegram bot ownership could not be verified. Contact support." } };
+      }
+      // Check both the credential and actual remote webhook destination.
+      // getWebhookInfo does not reveal the registered secret; only a real
+      // incoming update can demonstrate that the secret matches.
+      try {
+        const me = await axios.get(
+          `https://api.telegram.org/bot${botToken}/getMe`,
+          { timeout: 10_000 }
+        );
+        const remoteUrl = await readTelegramWebhookUrl(botToken);
+        if (me.data?.ok !== true || String(me.data?.result?.id) !== botId ||
+            remoteUrl !== telegramWebhookUrlForSeller(sellerId)) {
+          await prisma.channelConnection.update({
+            where: { id: connection.id }, data: { isActive: false },
+          });
+          return { status: 409, body: { message: "Telegram connection needs to be reconnected." } };
+        }
+        const updated = await prisma.channelConnection.update({
+          where: { id: connection.id },
+          data: {
+            externalAccountId: botId,
+            name: typeof me.data.result.first_name === "string" ? me.data.result.first_name : "Telegram Bot",
+            metadata: { botUsername: typeof me.data.result.username === "string" ? me.data.result.username : null },
+          },
+        });
+        return { status: 200, body: { ...telegramStatus(updated), valid: true } };
+      } catch (error) {
+        const status = (error as { response?: { status?: number } })?.response?.status;
+        if (status === 401 || status === 404) {
+          await prisma.channelConnection.update({
+            where: { id: connection.id }, data: { isActive: false },
+          });
+          return { status: 409, body: { message: "Telegram bot token is no longer valid. Reconnect with a valid token." } };
+        }
+        // A temporary provider failure is not evidence of disconnection.
+        return { status: 502, body: { message: "Could not verify Telegram right now. Please try again." } };
+      }
+    });
+    return res.status(result.status).json(result.body);
+  } catch {
+    logger.error("Failed to validate Telegram");
+    return res.status(500).json({ message: "Could not validate Telegram" });
+  }
+};
+
+export const disconnectTelegram = async (req: Request, res: Response) => {
+  const sellerId = (req as AuthRequest).user?.sellerId;
+  if (!sellerId) return res.status(401).json({ message: "Unauthorized" });
+  try {
+    const result = await withTelegramConnectionLock(sellerId, async (): Promise<TelegramConnectResult> => {
+      const connection = await readTelegramConnection(sellerId);
+      if (!connection) return { status: 200, body: telegramStatus(null) };
+      if (!connection.accessToken && !connection.isActive) {
+        return { status: 200, body: telegramStatus(connection) };
+      }
+
+      // Disable inbound/outbound processing durably before touching Telegram.
+      // Retain the row and identity so existing conversations keep their IDs.
+      await prisma.channelConnection.update({
+        where: { id: connection.id }, data: { isActive: false },
+      });
+      let botId = connection.externalAccountId;
+      if (connection.accessToken) {
+        try {
+          const botToken = decrypt(connection.accessToken);
+          const tokenId = getTelegramBotIdFromToken(botToken);
+          if (!tokenId || !/^\d+:[A-Za-z0-9_-]+$/.test(botToken) ||
+              (botId && botId !== tokenId) ||
+              await telegramBotClaimedElsewhere(sellerId, tokenId)) {
+            return { status: 409, body: { message: "Telegram is disabled locally, but ownership could not be verified. Contact support to finish disconnecting." } };
+          }
+          botId = tokenId;
+          const remoteUrl = await readTelegramWebhookUrl(botToken);
+          // Never remove a webhook belonging to another service or seller.
+          const ownUrl = telegramWebhookUrlForSeller(sellerId);
+          if (remoteUrl && (remoteUrl === ownUrl || remoteUrl === connection.webhookUrl ||
+              remoteUrl === ownUrl.replace("/telegram/", "/telegram/telegram/"))) {
+            const response = await axios.post(
+              `https://api.telegram.org/bot${botToken}/deleteWebhook`,
+              { drop_pending_updates: false },
+              { timeout: 10_000 }
+            );
+            if (response.data?.ok !== true) throw new Error("Webhook deletion not confirmed");
+          }
+        } catch {
+          // Retryable; the bot is disabled locally and the encrypted
+          // credentials remain available to retry cleanup or reconnect.
+          return { status: 502, body: { message: "Telegram is disabled locally, but webhook removal could not be confirmed. Retry disconnect or reconnect." } };
+        }
+      }
+      const updated = await prisma.channelConnection.update({
+        where: { id: connection.id },
+        data: {
+          isActive: false,
+          externalAccountId: botId,
+          accessToken: null,
+          webhookSecret: null,
+          webhookUrl: null,
+        },
+      });
+      return { status: 200, body: telegramStatus(updated) };
+    });
+    return res.status(result.status).json(result.body);
+  } catch {
+    logger.error("Failed to disconnect Telegram");
+    return res.status(500).json({ message: "Could not disconnect Telegram" });
   }
 };
 

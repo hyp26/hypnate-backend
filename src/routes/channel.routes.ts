@@ -1,6 +1,9 @@
 import { Router } from "express";
 import {
   connectTelegram,
+  getTelegramStatus,
+  validateTelegramConnection,
+  disconnectTelegram,
   connectWhatsApp,
   whatsappCallback,
   getWhatsAppStatus,
@@ -18,6 +21,28 @@ router.post(
   verifyToken,
   requirePlanFeature("commerceWorkspace"),
   connectTelegram
+);
+
+// Telegram connection lifecycle
+router.get(
+  "/telegram/status",
+  verifyToken,
+  requirePlanFeature("commerceWorkspace"),
+  getTelegramStatus
+);
+
+router.post(
+  "/telegram/validate",
+  verifyToken,
+  requirePlanFeature("commerceWorkspace"),
+  validateTelegramConnection
+);
+
+router.post(
+  "/telegram/disconnect",
+  verifyToken,
+  requirePlanFeature("commerceWorkspace"),
+  disconnectTelegram
 );
 
 // WhatsApp OAuth
