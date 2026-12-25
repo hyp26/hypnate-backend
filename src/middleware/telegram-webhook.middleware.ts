@@ -33,6 +33,7 @@ export const verifyTelegramWebhookSecret = async (
           isActive: true,
         },
         select: {
+          id: true,
           webhookSecret: true,
         },
       });
@@ -69,6 +70,12 @@ export const verifyTelegramWebhookSecret = async (
       return res.sendStatus(401);
     }
 
+    // Bind the verified delivery to this exact reservation. The claim
+    // path rechecks it under the same advisory lock as local release.
+    res.locals.telegramWebhookConnection = {
+      id: connection.id,
+      webhookSecret: connection.webhookSecret,
+    };
     return next();
   } catch {
     return res.sendStatus(401);

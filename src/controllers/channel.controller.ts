@@ -6,6 +6,7 @@ import prisma from "../prisma/client";
 import { AuthRequest } from "../middleware/authMiddleware";
 import { encrypt, decrypt } from "../services/crypto.service";
 import { logger } from "../utils/logger";
+import { acquireTelegramSellerLock } from "../services/telegramConnectionLock.service";
 import { AppError } from "../utils/AppError";
 import { ENV } from "../config/env";
 import {
@@ -126,7 +127,6 @@ const redirectWithWhatsAppResult = (
    TELEGRAM CONNECTION
 ---------------------------------------------------- */
 
-const TELEGRAM_CONNECTION_LOCK_NAMESPACE = 0x54474c;
 // Separate namespace for the bot identity (a bot has only one webhook).
 const TELEGRAM_BOT_LOCK_NAMESPACE = 0x54474d;
 
@@ -164,13 +164,13 @@ const withLocalTelegramConnectionQueue = async <T>(
 
 /**
  * Serialize a seller's Telegram lifecycle across backend instances.
- * The transaction is used only to hold the transaction-scoped advisory lock.
- * Lifecycle writes intentionally use the main Prisma client so credential
- * persistence commits before the external Telegram API request.
+ * Lifecycle writes involving Telegram HTTP intentionally use the main Prisma
+ * client so credentials commit before external requests. Local-only release
+ * instead uses the lock transaction for its checks and removal.
  */
 const withTelegramConnectionLock = async <T>(
   sellerId: number,
-  operation: () => Promise<T>,
+  operation: (lockTx: Prisma.TransactionClient) => Promise<T>,
   botId?: string
 ): Promise<T> =>
   withLocalTelegramConnectionQueue(() =>
@@ -179,12 +179,7 @@ const withTelegramConnectionLock = async <T>(
         // PostgreSQL's two-int advisory-lock keyspace is separate from the
         // one-bigint keyspace used by existing WhatsApp phone-number locks.
         // $executeRaw is intentional: pg_advisory_xact_lock returns void.
-        await lockTx.$executeRaw`
-          SELECT pg_advisory_xact_lock(
-            CAST(${TELEGRAM_CONNECTION_LOCK_NAMESPACE} AS INTEGER),
-            CAST(${sellerId} AS INTEGER)
-          )
-        `;
+        await acquireTelegramSellerLock(lockTx, sellerId);
         if (botId) {
           await lockTx.$executeRaw`
             SELECT pg_advisory_xact_lock(
@@ -193,7 +188,7 @@ const withTelegramConnectionLock = async <T>(
             )
           `;
         }
-        return operation();
+        return operation(lockTx);
       },
       { maxWait: 10_000, timeout: 30_000 }
     )
@@ -599,6 +594,7 @@ const telegramStatus = (connection: TelegramConnectionRow) => {
     botUsername: typeof metadata?.botUsername === "string" ? metadata.botUsername : null,
     updatedAt: connection?.updatedAt ?? null,
     hasReservation: Boolean(connection),
+    reservationId: connection?.id ?? null,
   };
 };
 
@@ -760,6 +756,64 @@ export const disconnectTelegram = async (req: Request, res: Response) => {
   } catch {
     logger.error("Failed to disconnect Telegram");
     return res.status(500).json({ message: "Could not disconnect Telegram" });
+  }
+};
+
+/**
+ * Explicit local recovery for an unused, disabled bot. This is not a remote
+ * webhook deletion: an unavailable old token may make that impossible.
+ * Never release a reservation with any conversation or webhook history,
+ * even if all messages were deleted or an update failed.
+ */
+export const releaseUnusedTelegramReservation = async (req: Request, res: Response) => {
+  const sellerId = (req as AuthRequest).user?.sellerId;
+  if (!sellerId) return res.status(401).json({ message: "Unauthorized" });
+  const reservationId = req.body?.reservationId;
+  if (req.body?.confirm !== true || !Number.isSafeInteger(reservationId) || reservationId <= 0) {
+    return res.status(400).json({ message: "Confirm release of the specific unused Telegram reservation." });
+  }
+  try {
+    const result = await withTelegramConnectionLock(sellerId, async (tx): Promise<TelegramConnectResult> => {
+      const connection = await tx.channelConnection.findUnique({
+        where: { sellerId_platform: { sellerId, platform: "TELEGRAM" } },
+      });
+      if (!connection || connection.id !== reservationId || connection.isActive) {
+        return { status: 409, body: {
+          code: "TELEGRAM_RESERVATION_CHANGED",
+          message: "Telegram must be disabled and the reservation must still match. Refresh status first.",
+        } };
+      }
+      // The same per-seller lock fences authenticated incoming claims.
+      // If an older delivery already claimed an update, this check blocks
+      // release. If it has not, the old authenticated row will no longer
+      // exist when that delivery acquires the lock.
+      const [conversations, updates] = await Promise.all([
+        tx.conversation.count({ where: { sellerId, platform: "TELEGRAM" } }),
+        tx.telegramWebhookUpdate.count({ where: { sellerId } }),
+      ]);
+      if (conversations !== 0 || updates !== 0) {
+        return { status: 409, body: {
+          code: "TELEGRAM_HISTORY_EXISTS",
+          message: "This bot has Telegram history. Contact support for a history-preserving replacement.",
+        } };
+      }
+      const removed = await tx.channelConnection.deleteMany({
+        where: { id: reservationId, sellerId, platform: "TELEGRAM", isActive: false },
+      });
+      if (removed.count !== 1) {
+        return { status: 409, body: { code: "TELEGRAM_RESERVATION_CHANGED", message: "Telegram reservation changed. Refresh status first." } };
+      }
+      return { status: 200, body: {
+        ...telegramStatus(null),
+        released: true,
+        remoteCleanupConfirmed: false,
+      } };
+    });
+    if (result.status === 200) logger.info("Unused Telegram reservation released locally", { sellerId, reservationId });
+    return res.status(result.status).json(result.body);
+  } catch {
+    logger.error("Failed to release unused Telegram reservation");
+    return res.status(500).json({ message: "Could not release the unused Telegram reservation." });
   }
 };
 

@@ -4,6 +4,7 @@ import {
   getTelegramStatus,
   validateTelegramConnection,
   disconnectTelegram,
+  releaseUnusedTelegramReservation,
   connectWhatsApp,
   whatsappCallback,
   getWhatsAppStatus,
@@ -43,6 +44,13 @@ router.post(
   verifyToken,
   requirePlanFeature("commerceWorkspace"),
   disconnectTelegram
+);
+
+router.post(
+  "/telegram/release-unused",
+  verifyToken,
+  requirePlanFeature("commerceWorkspace"),
+  releaseUnusedTelegramReservation
 );
 
 // WhatsApp OAuth

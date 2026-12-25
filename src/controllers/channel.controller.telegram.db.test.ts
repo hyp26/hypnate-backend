@@ -1080,3 +1080,114 @@ dbTest("canonical webhook receives once and the Conversations send path records 
     await cleanupSeller(seller.id);
   }
 });
+
+
+dbTest("explicit local release of an unused disabled reservation permits a new bot and rejects old authenticated deliveries", async () => {
+  const seller = await createSeller();
+  const api = mockTelegramApi(123456);
+  try {
+    const first = makeResponse();
+    await controller.connectTelegram(makeRequest(seller.id, "123456:old-token"), first);
+    assert.equal(first.statusCode, 200);
+    const original = await prisma.channelConnection.findFirst({ where: { sellerId: seller.id, platform: "TELEGRAM" } });
+    // No local release of active bots or unconfirmed removal.
+    const release = (id: number, confirm: boolean) => {
+      const response = makeResponse();
+      return controller.releaseUnusedTelegramReservation({ user: { sellerId: seller.id }, body: { reservationId: id, confirm } }, response).then(() => response);
+    };
+    assert.equal((await release(original.id, false)).statusCode, 400);
+    assert.equal((await release(original.id, true)).statusCode, 409);
+    api.options.webhookUrl = first.body.webhookUrl;
+    api.options.postError = new Error("old provider token unavailable");
+    const failed = makeResponse();
+    await controller.disconnectTelegram(makeRequest(seller.id, ""), failed);
+    assert.equal(failed.statusCode, 502);
+    assert.equal((await prisma.channelConnection.findUnique({ where: { id: original.id } })).isActive, false);
+    assert.equal((await release(original.id + 100000, true)).statusCode, 409);
+    const result = await release(original.id, true);
+    assert.equal(result.statusCode, 200);
+    assert.equal(result.body.released, true);
+    assert.equal(result.body.remoteCleanupConfirmed, false);
+    assert.equal(result.body.hasReservation, false);
+    assert.equal(await prisma.channelConnection.findUnique({ where: { id: original.id } }), null);
+    api.options.postError = undefined;
+    const second = makeResponse();
+    await controller.connectTelegram(makeRequest(seller.id, "654321:new-token"), second);
+    assert.equal(second.statusCode, 200);
+    const current = await prisma.channelConnection.findFirst({ where: { sellerId: seller.id, platform: "TELEGRAM" } });
+    assert.notEqual(current.id, original.id);
+    assert.equal(current.externalAccountId, "654321");
+    assert.equal(current.isActive, true);
+    const incoming = require("./webhook/telegram/incoming.controller");
+    // Simulate webhook middleware accepting the old secret before retirement,
+    // with its claim delayed until after the new reservation was activated.
+    const stale = await incoming.acquireVerifiedTelegramClaim(seller.id, 777001, new Date(), {
+      id: original.id, webhookSecret: original.webhookSecret,
+    });
+    assert.equal(stale, null);
+    assert.equal(await prisma.telegramWebhookUpdate.count({ where: { sellerId: seller.id } }), 0);
+    const fresh = await incoming.acquireVerifiedTelegramClaim(seller.id, 777001, new Date(), {
+      id: current.id, webhookSecret: current.webhookSecret,
+    });
+    assert.equal(fresh.outcome, "owned");
+  } finally {
+    api.restore();
+    await prisma.telegramWebhookUpdate.deleteMany({ where: { sellerId: seller.id } });
+    await cleanupSeller(seller.id);
+  }
+});
+
+dbTest("local release rejects existing Telegram conversations or previously claimed webhook updates", async () => {
+  const seller = await createSeller();
+  try {
+    const connection = await prisma.channelConnection.create({ data: {
+      sellerId: seller.id, platform: "TELEGRAM", externalAccountId: "123456",
+      isActive: false,
+    } });
+    const release = async () => {
+      const res = makeResponse();
+      await controller.releaseUnusedTelegramReservation({ user: { sellerId: seller.id }, body: {
+        reservationId: connection.id, confirm: true,
+      } }, res);
+      return res;
+    };
+    const conversation = await prisma.conversation.create({ data: {
+      sellerId: seller.id, platform: "TELEGRAM", customerName: "Test", externalUserId: "123",
+      externalThreadId: String(connection.id),
+    } });
+    let response = await release();
+    assert.equal(response.statusCode, 409);
+    assert.equal(response.body.code, "TELEGRAM_HISTORY_EXISTS");
+    assert.ok(await prisma.conversation.findUnique({ where: { id: conversation.id } }));
+    await prisma.conversation.delete({ where: { id: conversation.id } });
+    await prisma.telegramWebhookUpdate.create({ data: { sellerId: seller.id, updateId: 777002, status: "FAILED" } });
+    response = await release();
+    assert.equal(response.statusCode, 409);
+    assert.equal(response.body.code, "TELEGRAM_HISTORY_EXISTS");
+    assert.ok(await prisma.channelConnection.findUnique({ where: { id: connection.id } }));
+    assert.equal(await prisma.telegramWebhookUpdate.count({ where: { sellerId: seller.id } }), 1);
+  } finally {
+    await prisma.conversation.deleteMany({ where: { sellerId: seller.id, platform: "TELEGRAM" } });
+    await prisma.telegramWebhookUpdate.deleteMany({ where: { sellerId: seller.id } });
+    await cleanupSeller(seller.id);
+  }
+});
+
+dbTest("release cannot remove another seller's Telegram reservation", async () => {
+  const first = await createSeller();
+  const second = await createSeller();
+  try {
+    const other = await prisma.channelConnection.create({ data: {
+      sellerId: second.id, platform: "TELEGRAM", externalAccountId: "123456", isActive: false,
+    } });
+    const response = makeResponse();
+    await controller.releaseUnusedTelegramReservation({
+      user: { sellerId: first.id }, body: { confirm: true, reservationId: other.id },
+    }, response);
+    assert.equal(response.statusCode, 409);
+    assert.ok(await prisma.channelConnection.findUnique({ where: { id: other.id } }));
+  } finally {
+    await cleanupSeller(first.id);
+    await cleanupSeller(second.id);
+  }
+});
