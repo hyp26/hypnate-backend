@@ -9,7 +9,10 @@ export async function findAuthorizedAttachment(sellerId: number, conversationId:
   return prisma.$transaction(async tx => {
     if (!(await resolveConversationAccess(tx, conversationId, sellerId))) return null;
     return tx.messageAttachment.findFirst({
-      where: { messageId, message: { conversationId, direction: "INBOUND", sender: "CUSTOMER" } },
+      where: { messageId, message: { conversationId, OR: [
+        { direction: "INBOUND", sender: "CUSTOMER" },
+        { direction: "OUTBOUND", sender: "SELLER" },
+      ] } },
     });
   }, { maxWait: 10000, timeout: 30000 });
 }
@@ -37,10 +40,12 @@ export const getChatAttachment = async (req: Request, res: Response) => {
       return res.status(404).json({ message: "Attachment not found" });
     }
     const image = attachment.kind === "image" && ["image/jpeg", "image/png", "image/webp", "image/gif"].includes(attachment.mimeType);
+    const video = attachment.kind === "video" && attachment.mimeType === "video/mp4";
+    const inline = image || video;
     const name = safeAttachmentFilename(attachment.fileName, "attachment");
     res.set("X-Content-Type-Options", "nosniff");
-    res.set("Content-Disposition", (image ? "inline" : "attachment") + '; filename="' + name + '"');
-    res.type(image ? attachment.mimeType : "application/octet-stream");
+    res.set("Content-Disposition", (inline ? "inline" : "attachment") + '; filename="' + name + '"');
+    res.type(inline ? attachment.mimeType : "application/octet-stream");
     return res.send(bytes);
   } catch {
     return res.status(503).json({ message: "Attachment temporarily unavailable" });
