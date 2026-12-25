@@ -1,7 +1,7 @@
 name: Telegram integration checks
 on:
   push:
-    branches: [feat/telegram-complete-lifecycle]
+    branches: [feat/telegram-complete-lifecycle, fix/session-refresh-telegram]
   pull_request:
     paths:
       - 'src/**'
@@ -62,6 +62,7 @@ jobs:
       - name: Telegram and WhatsApp regression tests
         run: |
           node --test --test-concurrency=1 \
+            dist/middleware/authMiddleware.test.js \
             dist/controllers/channel.controller.telegram.db.test.js \
             dist/controllers/webhook/telegram/incoming.controller.test.js \
             dist/controllers/webhook/telegram/incoming.controller.db.test.js \

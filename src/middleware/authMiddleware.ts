@@ -110,6 +110,7 @@ export const createVerifyToken =
     if (!token) {
       res.status(401).json({
         message: "Authentication required",
+        code: "ACCESS_TOKEN_MISSING",
       });
       return;
     }
@@ -127,14 +128,18 @@ export const createVerifyToken =
       ) {
         res.status(401).json({
           message: "Invalid authentication token",
+          code: "ACCESS_TOKEN_INVALID",
         });
         return;
       }
 
       payload = decoded as AccessTokenPayload;
-    } catch {
+    } catch (error) {
+      // The browser may retain an expired access JWT until its cookie expires.
+      // Only a genuine expiration is eligible for session refresh.
       res.status(401).json({
         message: "Invalid or expired authentication token",
+        code: error instanceof jwt.TokenExpiredError ? "TOKEN_EXPIRED" : "ACCESS_TOKEN_INVALID",
       });
       return;
     }
@@ -168,6 +173,7 @@ export const createVerifyToken =
       if (!seller) {
         res.status(401).json({
           message: "Invalid or expired authentication token",
+          code: "ACCESS_TOKEN_INVALID",
         });
         return;
       }
