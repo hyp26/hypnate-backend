@@ -5,7 +5,9 @@ import { verifyTelegramWebhookSecret } from "../../middleware/telegram-webhook.m
 const router = Router();
 
 router.post(
-  "/telegram/:sellerId",
+  // Mounted at /api/webhooks/telegram in index.ts. Keep the old doubled path
+  // as a compatibility alias for bots configured before this correction.
+  ["/:sellerId", "/telegram/:sellerId"],
   verifyTelegramWebhookSecret,
   telegramWebhook
 );

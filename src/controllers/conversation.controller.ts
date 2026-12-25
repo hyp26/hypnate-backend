@@ -576,8 +576,9 @@ export const sendMessage = async (
      */
     const externalMessageId =
       providerResponse?.messages?.[0]?.id ??
-      providerResponse?.message_id ??
-      null;
+      (conversation.platform === "TELEGRAM" && providerResponse?.result?.message_id != null
+        ? String(providerResponse.result.message_id)
+        : providerResponse?.message_id ?? null);
 
     const message =
       await prisma.message.create({
