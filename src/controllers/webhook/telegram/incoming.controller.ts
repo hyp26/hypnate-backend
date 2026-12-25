@@ -2,6 +2,7 @@ import { Request, Response } from "express";
 import crypto from "crypto";
 import type { Prisma } from "@prisma/client";
 import { acquireTelegramSellerLock } from "../../../services/telegramConnectionLock.service";
+import { telegramAttachment, attachmentDisplay, IncomingAttachment } from "../../../services/chatAttachmentReference.service";
 import prisma from "../../../prisma/client";
 import { logger } from "../../../utils/logger";
 
@@ -60,10 +61,9 @@ import { logger } from "../../../utils/logger";
  *   on a durable PROCESSED confirmation, else 503; db_error → 500;
  *   a failed confirmation read → 503.
  *
- * Non-text Telegram messages: only a textual placeholder like
- * "[Telegram photo message]" is persisted (mirroring the WhatsApp
- * convention). Media files are NOT downloaded, stored, or referenced —
- * mediaUrl stays null and no media bytes are retained anywhere.
+ * Supported images and documents enqueue an attachment job atomically
+ * with the message and ledger. Network I/O is handled by the separate
+ * media worker. Unsupported media retain their text placeholders.
  */
 
 export const TELEGRAM_CLAIM_STALE_MS = 5 * 60 * 1000;
@@ -81,6 +81,7 @@ export interface TelegramInboundMessage {
   senderName: string;
   isBot: boolean;
   messageType: string;
+  attachment?: IncomingAttachment;
 }
 
 export interface ClassifiedTelegramUpdate {
@@ -225,11 +226,13 @@ function parseInboundMessage(
       : {};
 
   const firstName = from.first_name;
+  const attachment = telegramAttachment(record);
 
   return {
     chatId: String(chat.id),
     messageId: String(record.message_id),
-    text: resolveInboundText(record),
+    text: attachment && typeof record.caption === "string" && record.caption.trim() ? record.caption : resolveInboundText(record),
+    ...(attachment ? { attachment } : {}),
     senderName:
       typeof firstName === "string" && firstName.length > 0
         ? firstName
@@ -538,6 +541,7 @@ type LedgerClient = {
 type TxClient = {
   conversation: any;
   message: any;
+  messageAttachment?: any;
   telegramWebhookUpdate: any;
 };
 
@@ -844,6 +848,7 @@ export async function persistInboundMessage(
       metadata: {
         telegramUpdateId: updateId,
         telegramUpdateType: updateType,
+        ...(message.attachment ? { chatAttachment: attachmentDisplay(message.attachment) } : {}),
       },
     },
     skipDuplicates: true,
@@ -880,6 +885,15 @@ export async function persistInboundMessage(
       },
     },
   });
+
+  if (message.attachment && newMessage) {
+    if (!tx.messageAttachment) throw new Error("Attachment job delegate missing");
+    await tx.messageAttachment.create({ data: {
+      messageId: newMessage.id, platform: "TELEGRAM",
+      sourceSellerId: sellerId, sourceConnectionId: Number(externalThreadId),
+      sourceThreadId: externalThreadId, ...message.attachment,
+    } });
+  }
 
   const updatedConversation = await tx.conversation.update({
     where: { id: conversation.id },

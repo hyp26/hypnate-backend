@@ -1,4 +1,5 @@
 import { ENV } from "./config/env";
+import { startChatAttachmentWorker } from "./services/chatAttachment.service";
 import { verifyRequestOrigin } from "./middleware/origin.middleware";
 import express from "express";
 import cors from "cors";
@@ -609,6 +610,7 @@ io.on("connection", (socket) => {
 const PORT = ENV.PORT;
 
 httpServer.listen(PORT, "0.0.0.0", () => {
+  if (ENV.NODE_ENV !== "test") startChatAttachmentWorker();
   logger.info("HTTP server started", {
     port: PORT,
     environment: ENV.NODE_ENV ?? "development",

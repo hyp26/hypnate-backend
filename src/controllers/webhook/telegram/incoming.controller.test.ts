@@ -692,19 +692,16 @@ test("the controller never imports the Telegram send service", async (t) => {
   assert.ok(!source.includes("telegram.service"));
 });
 
-test("non-text placeholders document that no media bytes are persisted", async (t) => {
-  const source = findControllerSource();
-
-  if (source === null) {
-    return t.skip("controller source not reachable from this run location");
-  }
-
-  // The controller must document that media files are not downloaded or
-  // stored; only the textual placeholder is persisted. The check is
-  // case-insensitive so it does not depend on comment capitalization.
-  assert.ok(source.toLowerCase().includes("media files are not downloaded"));
-  assert.ok(!source.includes("getFile"));
-  assert.ok(!source.includes("file_id"));
+test("photo references and captions are parsed while unsupported media use placeholders", () => {
+  const parsed = classifyTelegramUpdate({
+    update_id: 1010,
+    message: { message_id: 50, chat: { id: 555001 }, caption: "Product photo",
+      photo: [{ file_id: "small", width: 30, height: 30 }, { file_id: "large", width: 200, height: 200 }] }
+  });
+  assert.equal(parsed.message?.text, "Product photo");
+  assert.equal(parsed.message?.attachment?.providerFileId, "large");
+  assert.equal(parsed.message?.attachment?.kind, "image");
+  assert.equal(resolveInboundText({ voice: {} }), "[Telegram voice message]");
 });
 
 test("all terminal paths use the shared acknowledgeTerminal policy", async (t) => {

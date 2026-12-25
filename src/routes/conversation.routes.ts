@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { getChatAttachment } from "../controllers/chatAttachment.controller";
 
 import {
   getConversations,
@@ -48,6 +49,8 @@ router.get(
   verifyToken,
   getMessages
 );
+
+router.get("/:id/messages/:messageId/attachment", verifyToken, getChatAttachment);
 
 router.post(
   "/:id/messages",

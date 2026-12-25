@@ -12,6 +12,7 @@ import {
   resolveActiveOwner,
 } from "../../../services/whatsappOwnership.service";
 import { emitAuthorizedConversationEvents } from "../../../services/conversationRealtime.service";
+import { whatsappAttachment, attachmentDisplay } from "../../../services/chatAttachmentReference.service";
 
 const getCustomerName = (
   contacts: unknown,
@@ -88,10 +89,13 @@ const processMessage = async (
     message.type ?? "text"
   );
 
+  const attachment = whatsappAttachment(message);
+  const caption = attachment && typeof message[messageType]?.caption === "string"
+    ? message[messageType].caption.trim() : "";
   const text =
     messageType === "text"
       ? String(message.text?.body ?? "").trim()
-      : `[WhatsApp ${messageType} message]`;
+      : caption || `[WhatsApp ${messageType} message]`;
 
   if (!text) {
     return null;
@@ -231,11 +235,19 @@ const processMessage = async (
               text,
               type: messageType,
               externalMessageId,
-              metadata: safeMetadata,
+              metadata: { ...safeMetadata, ...(attachment ? { chatAttachment: attachmentDisplay(attachment) } : {}) },
               isRead: false,
               createdAt,
             },
           });
+
+        if (attachment) {
+          await tx.messageAttachment.create({ data: {
+            messageId: newMessage.id, platform: "WHATSAPP",
+            sourceSellerId: sellerId, sourceConnectionId: owner.connectionId,
+            sourceThreadId: phoneNumberId, ...attachment,
+          } });
+        }
 
         const updatedConversation =
           await tx.conversation.update({

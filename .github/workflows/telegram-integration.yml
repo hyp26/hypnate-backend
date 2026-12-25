@@ -1,7 +1,7 @@
 name: Telegram integration checks
 on:
   push:
-    branches: [feat/telegram-complete-lifecycle, fix/session-refresh-telegram, fix/telegram-unused-bot-recovery]
+    branches: [feat/telegram-complete-lifecycle, fix/session-refresh-telegram, fix/telegram-unused-bot-recovery, feat/private-chat-media]
   pull_request:
     paths:
       - 'src/**'
@@ -63,6 +63,8 @@ jobs:
         run: |
           node --test --test-concurrency=1 \
             dist/middleware/authMiddleware.test.js \
+            dist/services/chatAttachment.test.js \
+            dist/services/chatAttachment.db.test.js \
             dist/controllers/channel.controller.telegram.db.test.js \
             dist/controllers/webhook/telegram/incoming.controller.test.js \
             dist/controllers/webhook/telegram/incoming.controller.db.test.js \

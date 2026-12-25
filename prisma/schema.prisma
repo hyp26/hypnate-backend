@@ -472,6 +472,7 @@ model Message {
   type String @default("text")
 
   mediaUrl String?
+  attachment MessageAttachment?
 
   externalMessageId String?
   metadata          Json?
@@ -491,6 +492,35 @@ model Message {
   @@unique([conversationId, externalMessageId])
   @@index([conversationId])
   @@index([conversationId, createdAt])
+}
+
+
+// Durable, private inbound media jobs. Do not store signed URLs or tokens.
+model MessageAttachment {
+  id                 Int      @id @default(autoincrement())
+  messageId          Int      @unique
+  message            Message  @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  platform           Platform
+  sourceSellerId     Int
+  sourceConnectionId Int
+  sourceThreadId     String
+  providerFileId     String
+  kind               String
+  fileName           String
+  declaredSize       Int?
+  status             String   @default("PENDING")
+  attempts           Int      @default(0)
+  nextAttemptAt      DateTime @default(now())
+  leaseToken         String?
+  leaseUntil         DateTime?
+  storageKey         String?
+  mimeType           String?
+  byteSize           Int?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@index([status, nextAttemptAt])
+  @@index([status, leaseUntil])
 }
 
 // ─────────────────────────────────────────────
