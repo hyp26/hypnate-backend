@@ -1,5 +1,7 @@
 import { Request, Response } from "express";
 import crypto from "crypto";
+import type { Prisma } from "@prisma/client";
+import { acquireTelegramSellerLock } from "../../../services/telegramConnectionLock.service";
 import prisma from "../../../prisma/client";
 import { logger } from "../../../utils/logger";
 
@@ -551,29 +553,20 @@ type TxClient = {
 export async function acquireClaim(
   sellerId: number,
   updateId: number,
-  now: Date
+  now: Date,
+  client: Pick<Prisma.TransactionClient, "telegramWebhookUpdate"> = prisma
 ): Promise<{
   outcome: TelegramClaimAcquisition;
   claimToken: string;
 }> {
   const claimToken = crypto.randomUUID();
 
-  try {
-    await prisma.telegramWebhookUpdate.create({
-      data: {
-        sellerId,
-        updateId,
-        status: "PROCESSING",
-        claimToken,
-      },
-    });
-
-    return { outcome: "owned", claimToken };
-  } catch (err) {
-    if (!isUniqueConstraintViolation(err)) {
-      throw err;
-    }
-  }
+  // ON CONFLICT DO NOTHING avoids aborting a transaction on duplicates.
+  const created = await client.telegramWebhookUpdate.createMany({
+    data: { sellerId, updateId, status: "PROCESSING", claimToken },
+    skipDuplicates: true,
+  });
+  if (created.count === 1) return { outcome: "owned", claimToken };
 
   /*
    * Row exists: atomically reclaim it, but only if the previous
@@ -586,7 +579,7 @@ export async function acquireClaim(
     now.getTime() - TELEGRAM_CLAIM_STALE_MS
   );
 
-  const reclaimed = await prisma.telegramWebhookUpdate.updateMany({
+  const reclaimed = await client.telegramWebhookUpdate.updateMany({
     where: {
       sellerId,
       updateId,
@@ -611,7 +604,7 @@ export async function acquireClaim(
    * acknowledged as a duplicate; a fresh PROCESSING row belongs to
    * another in-flight worker and is NOT proof of persistence.
    */
-  const existing = await prisma.telegramWebhookUpdate.findUnique({
+  const existing = await client.telegramWebhookUpdate.findUnique({
     where: {
       sellerId_updateId: { sellerId, updateId },
     },
@@ -623,6 +616,34 @@ export async function acquireClaim(
   }
 
   return { outcome: "busy", claimToken };
+}
+
+export interface VerifiedTelegramReservation {
+  id: number;
+  webhookSecret: string;
+}
+
+/** Claim only while the exact secret-authenticated reservation is active.
+ * The claim is durable before releasing the seller lock; an unused-bot
+ * release cannot race past a claimed delivery. */
+export async function acquireVerifiedTelegramClaim(
+  sellerId: number,
+  updateId: number,
+  now: Date,
+  verified: VerifiedTelegramReservation
+) {
+  return prisma.$transaction(async (tx) => {
+    await acquireTelegramSellerLock(tx, sellerId);
+    const active = await tx.channelConnection.findFirst({
+      where: {
+        id: verified.id, sellerId, platform: "TELEGRAM",
+        isActive: true, webhookSecret: verified.webhookSecret,
+      },
+      select: { id: true },
+    });
+    if (!active) return null;
+    return acquireClaim(sellerId, updateId, now, tx);
+  }, { maxWait: 10000, timeout: 30000 });
 }
 
 /*
@@ -981,9 +1002,18 @@ export async function handleProcessingFailure(
   return "retry";
 }
 
-export const telegramWebhook = async (
+// HTTP entry point always requires the middleware-authenticated reservation.
+export const telegramWebhook = async (req: Request, res: Response) => {
+  const verified = res.locals.telegramWebhookConnection as VerifiedTelegramReservation | undefined;
+  if (!verified) return res.sendStatus(401);
+  return processTelegramWebhook(req, res, verified);
+};
+
+// Exported separately for existing database tests of the processing machinery.
+export const processTelegramWebhook = async (
   req: Request,
-  res: Response
+  res: Response,
+  verified?: VerifiedTelegramReservation
 ) => {
   const sellerId = Number(req.params.sellerId);
 
@@ -1017,12 +1047,11 @@ export const telegramWebhook = async (
      * Claim the update durably and atomically before touching any
      * conversation data. Duplicate deliveries collide here.
      */
-    const { outcome, claimToken: token } = await acquireClaim(
-      sellerId,
-      updateId,
-      now
-    );
-
+    const claim = verified
+      ? await acquireVerifiedTelegramClaim(sellerId, updateId, now, verified)
+      : await acquireClaim(sellerId, updateId, now);
+    if (!claim) return res.sendStatus(401);
+    const { outcome, claimToken: token } = claim;
     claimToken = token;
 
     if (outcome === "duplicate") {
@@ -1110,7 +1139,10 @@ export const telegramWebhook = async (
      * enforced end-to-end.
      */
     const connection = await prisma.channelConnection.findFirst({
-      where: { sellerId, platform: "TELEGRAM", isActive: true },
+      where: {
+        sellerId, platform: "TELEGRAM", isActive: true,
+        ...(verified ? { id: verified.id, webhookSecret: verified.webhookSecret } : {}),
+      },
       select: { id: true },
     });
 

@@ -182,8 +182,8 @@ dbTest("1. concurrent deliveries of the same update ID persist exactly one messa
     const body = messageUpdate(900001, 1, 501, "race one");
 
     const [resA, resB] = await Promise.all([
-      ctrl.telegramWebhook(makeReq(sellerId, body, io), makeRes()),
-      ctrl.telegramWebhook(makeReq(sellerId, body, io), makeRes()),
+      ctrl.processTelegramWebhook(makeReq(sellerId, body, io), makeRes()),
+      ctrl.processTelegramWebhook(makeReq(sellerId, body, io), makeRes()),
     ]);
 
     /*
@@ -229,7 +229,7 @@ dbTest("1. concurrent deliveries of the same update ID persist exactly one messa
       // The second 200 happened only after the durable commit; verify
       // it was never a busy-claim acknowledgment by replaying the
       // duplicate read path: a further retry also returns 200.
-      const replay = await ctrl.telegramWebhook(
+      const replay = await ctrl.processTelegramWebhook(
         makeReq(sellerId, body, io),
         makeRes()
       );
@@ -308,14 +308,14 @@ dbTest("3. two update IDs referring to the same Telegram message insert at most 
   try {
     const io = captureIo();
 
-    const first = await ctrl.telegramWebhook(
+    const first = await ctrl.processTelegramWebhook(
       makeReq(sellerId, messageUpdate(900010, 77, 502, "original"), io),
       makeRes()
     );
     assert.equal(first.statusCode, 200);
 
     // Telegram sometimes redelivers a message under a new update_id.
-    const second = await ctrl.telegramWebhook(
+    const second = await ctrl.processTelegramWebhook(
       makeReq(sellerId, messageUpdate(900011, 77, 502, "original"), io),
       makeRes()
     );
@@ -369,7 +369,7 @@ dbTest("4. a duplicate-message conflict inside the transaction does not abort it
 
     const before = conversation.unreadCount;
 
-    const res = await ctrl.telegramWebhook(
+    const res = await ctrl.processTelegramWebhook(
       makeReq(sellerId, messageUpdate(900020, 88, 503, "new copy"), captureIo()),
       makeRes()
     );
@@ -449,8 +449,8 @@ dbTest("6a. concurrent first messages from the same chat create one conversation
     const bodyB = messageUpdate(900041, 102, 505, "second");
 
     const [resA, resB] = await Promise.all([
-      ctrl.telegramWebhook(makeReq(sellerId, bodyA, io), makeRes()),
-      ctrl.telegramWebhook(makeReq(sellerId, bodyB, io), makeRes()),
+      ctrl.processTelegramWebhook(makeReq(sellerId, bodyA, io), makeRes()),
+      ctrl.processTelegramWebhook(makeReq(sellerId, bodyB, io), makeRes()),
     ]);
 
     // The conversation-create race is handled inside the delivery: a
@@ -664,7 +664,7 @@ dbTest("8. retry after a rolled-back transaction succeeds exactly once", async (
     });
 
     const io = captureIo();
-    const res = await ctrl.telegramWebhook(
+    const res = await ctrl.processTelegramWebhook(
       makeReq(sellerId, messageUpdate(900070, 110, 506, "attempt one"), io),
       makeRes()
     );
@@ -690,7 +690,7 @@ dbTest("9. one successful delivery produces exactly one message, one unread incr
   try {
     const io = captureIo();
 
-    const res = await ctrl.telegramWebhook(
+    const res = await ctrl.processTelegramWebhook(
       makeReq(sellerId, messageUpdate(900080, 120, 507, "just one"), io),
       makeRes()
     );
@@ -726,7 +726,7 @@ dbTest("10. a previously processed update returns HTTP 200 without side effects"
     const io = captureIo();
     const body = messageUpdate(900100, 130, 508, "once only");
 
-    const first = await ctrl.telegramWebhook(
+    const first = await ctrl.processTelegramWebhook(
       makeReq(sellerId, body, io),
       makeRes()
     );
@@ -736,7 +736,7 @@ dbTest("10. a previously processed update returns HTTP 200 without side effects"
     const beforeEvents = io.events.length;
 
     // Subsequent retries return 200 once durably processed.
-    const retry = await ctrl.telegramWebhook(
+    const retry = await ctrl.processTelegramWebhook(
       makeReq(sellerId, body, io),
       makeRes()
     );
@@ -768,7 +768,7 @@ dbTest("11. a duplicate delivery during fresh PROCESSING is NOT acknowledged pre
     });
 
     const io = captureIo();
-    const res = await ctrl.telegramWebhook(
+    const res = await ctrl.processTelegramWebhook(
       makeReq(sellerId, messageUpdate(900110, 131, 509, "in flight"), io),
       makeRes()
     );
@@ -809,7 +809,7 @@ dbTest("12. a failed original worker yields a retryable response; a later retry 
 
     // Telegram retries; the retry reclaims the FAILED row and completes.
     const io = captureIo();
-    const retry = await ctrl.telegramWebhook(
+    const retry = await ctrl.processTelegramWebhook(
       makeReq(sellerId, messageUpdate(900120, 132, 510, "retry me"), io),
       makeRes()
     );
@@ -833,7 +833,7 @@ dbTest("13. after the new owner processes the update, later deliveries are ackno
     const body = messageUpdate(900130, 133, 511, "owner wins");
 
     // New owner completes the update.
-    const owned = await ctrl.telegramWebhook(
+    const owned = await ctrl.processTelegramWebhook(
       makeReq(sellerId, body, io),
       makeRes()
     );
@@ -844,7 +844,7 @@ dbTest("13. after the new owner processes the update, later deliveries are ackno
 
     // Later deliveries of the same update are acknowledged (durable
     // PROCESSED) with no duplicate message or unread increment.
-    const later = await ctrl.telegramWebhook(
+    const later = await ctrl.processTelegramWebhook(
       makeReq(sellerId, body, io),
       makeRes()
     );
@@ -1041,7 +1041,7 @@ dbTest("19. an unsupported update is acknowledged 200 only after its PROCESSED f
       callback_query: { id: "cb1", from: { id: 7 } },
     };
 
-    const res = await ctrl.telegramWebhook(
+    const res = await ctrl.processTelegramWebhook(
       makeReq(sellerId, body, io),
       makeRes()
     );
@@ -1077,7 +1077,7 @@ dbTest("20. a bot message is acknowledged 200 after the durable PROCESSED flip a
       },
     };
 
-    const res = await ctrl.telegramWebhook(
+    const res = await ctrl.processTelegramWebhook(
       makeReq(sellerId, body, io),
       makeRes()
     );

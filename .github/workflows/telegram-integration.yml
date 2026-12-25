@@ -1,7 +1,7 @@
 name: Telegram integration checks
 on:
   push:
-    branches: [feat/telegram-complete-lifecycle, fix/session-refresh-telegram]
+    branches: [feat/telegram-complete-lifecycle, fix/session-refresh-telegram, fix/telegram-unused-bot-recovery]
   pull_request:
     paths:
       - 'src/**'
