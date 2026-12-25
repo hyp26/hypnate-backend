@@ -495,7 +495,7 @@ model Message {
 }
 
 
-/* Durable, private inbound media jobs. Do not store signed URLs or tokens. */
+// Durable, private inbound media jobs. Do not store signed URLs or tokens.
 model MessageAttachment {
   id                 Int      @id @default(autoincrement())
   messageId          Int      @unique
