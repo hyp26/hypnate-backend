@@ -27,6 +27,7 @@ Instagram supports feature-gated professional-account connection, two-way text D
 
 - If the preflight fails, the Send API was not called. Confirm WEBHOOK_BASE_URL is the public HTTPS API origin and that Cloudflare/Render permits signed GET/HEAD requests to the Instagram media route (without a browser challenge, login, redirect or rewrite). Do not disable global security controls or make Cloudinary assets public.
 - Render logs `Instagram media fetch authorized` distinguish self-checks from external requests and show no URLs/tokens. `Instagram media URL preflight failed` gives a safe reason/HTTP status; `Instagram Send API media request failed` gives only numeric provider codes and outcome. `Outbound media delivery not confirmed` includes the processing stage. Send errors/timeouts are not automatically retried because delivery may be ambiguous.
+- Instagram Login uses a one-item `message.attachments` array for images and `message.attachment` for videos, matching the current documented image-collection and video request shapes. No automatic resend with alternate payloads.
 - Live tests: send a fresh small JPEG/PNG, then an MP4 from an eligible conversation; verify both the recipient's Instagram inbox and the private Hypnate copy. Collect only HTTP status, Meta code/subcode and safe log lines if a failure remains.
 
 ## Security and test notes
@@ -39,3 +40,5 @@ References:
 - https://developers.facebook.com/docs/instagram/platform/instagram-api/changelog/
 - https://www.postman.com/meta/instagram/documentation/6yqw8pt/instagram-api
 - https://developers.facebook.com/docs/messenger-platform/send-messages/#limits
+
+- https://developers.facebook.com/documentation/instagram-platform/instagram-api-with-instagram-login/messaging-api (Send Images and Send audio, video or file)

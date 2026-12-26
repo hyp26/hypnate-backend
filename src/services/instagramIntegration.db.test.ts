@@ -404,7 +404,8 @@ dbTest("Instagram media controller sends private image/video capabilities and re
     assert.equal(delivery.verifyInstagramMediaDelivery(link.pathname.split("/").pop(), link.searchParams.get("expires"), link.searchParams.get("sig")), true);
     if (preflightFails) return { status: 200, headers: { "content-type": "text/html" }, data: Buffer.from("proxy challenge") };
     const video = link.pathname.endsWith(".mp4");
-    return { status: 200, headers: { "content-type": video ? "video/mp4" : "image/jpeg" }, data: video ? Buffer.from("000000186674797069736f6d0000000069736f6d6d703432", "hex") : Buffer.from([255,216,255,1]) };
+    const png = link.pathname.endsWith(".png");
+    return { status: 200, headers: { "content-type": video ? "video/mp4" : png ? "image/png" : "image/jpeg" }, data: video ? Buffer.from("000000186674797069736f6d0000000069736f6d6d703432", "hex") : png ? Buffer.from("89504e470d0a1a0a00000000", "hex") : Buffer.from([255,216,255,1]) };
   });
   let providerRejects = false;
   let deliveryCalls = 0;
@@ -412,25 +413,36 @@ dbTest("Instagram media controller sends private image/video capabilities and re
     if (url.endsWith("/subscribed_apps")) return accepted();
     assert.ok(url.endsWith("/" + c.accountId + "/messages"));
     assert.equal(body.recipient.id, customer);
-    const media = body.message.attachment;
-    assert.ok(["image", "video"].includes(media.type));
+    const image = body.message.attachments;
+    const video = body.message.attachment;
+    // Assert the exact shape for each kind, not only the URL or MIME.
+    assert.ok(Boolean(image) !== Boolean(video));
+    if (image) {
+      assert.ok(Array.isArray(image));
+      assert.equal(image.length, 1);
+      assert.equal(image[0].type, "image");
+    } else {
+      assert.equal(video.type, "video");
+    }
+    const media = image ? image[0] : video;
     const link = new URL(media.payload.url);
     assert.equal(link.origin, "https://api.example.test");
+    assert.equal(media.type, link.pathname.endsWith(".mp4") ? "video" : "image");
     assert.equal(delivery.verifyInstagramMediaDelivery(link.pathname.split("/").pop(), link.searchParams.get("expires"), link.searchParams.get("sig")), true);
     assert.equal(options.timeout, 30000);
     deliveryCalls++;
-    if (providerRejects) throw { isAxiosError: true, response: { status: 400, data: { error: { code: 100, error_subcode: 12345, message: "private-provider-url-and-token" } } } };
+    if (providerRejects) throw { isAxiosError: true, response: { status: 400, data: { error: { code: 100, error_subcode: 2018007, message: "private-provider-url-and-token" } } } };
     return { data: { recipient_id: customer, message_id: "media-" + deliveryCalls } };
   });
   try {
     await lifecycle.connectInstagramAccount(s.id, c);
     const incoming = await webhook.persistInstagramEvent(webhook.parseInstagramEvents(messageEvent(c.accountId, customer))[0]);
     const send = async (sellerId: number, mimeType = "image/jpeg", caption = "") => {
-      const bytes = mimeType === "video/mp4" ? Buffer.from("000000186674797069736f6d0000000069736f6d6d703432", "hex") : Buffer.from([255,216,255,1]);
+      const bytes = mimeType === "video/mp4" ? Buffer.from("000000186674797069736f6d0000000069736f6d6d703432", "hex") : mimeType === "image/png" ? Buffer.from("89504e470d0a1a0a00000000", "hex") : Buffer.from([255,216,255,1]);
       const res = response();
       await controller.sendConversationMedia({
         user: { sellerId }, params: { id: String(incoming.conversationId) }, body: { caption },
-        file: { buffer: bytes, originalname: mimeType === "video/mp4" ? "video.mp4" : "image.jpg", mimetype: mimeType },
+        file: { buffer: bytes, originalname: mimeType === "video/mp4" ? "video.mp4" : mimeType === "image/png" ? "image.png" : "image.jpg", mimetype: mimeType },
         app: { get: () => null },
       }, res);
       return res;
@@ -444,13 +456,13 @@ dbTest("Instagram media controller sends private image/video capabilities and re
     assert.equal(deliveryCalls, 0);
     preflightFails = false;
     providerRejects = true;
-    const rejected = await send(s.id);
+    const rejected = await send(s.id, "image/png");
     assert.equal(rejected.statusCode, 502);
-    assert.match(rejected.body.message, /code 100, subcode 12345/);
+    assert.match(rejected.body.message, /code 100, subcode 2018007/);
     assert.ok(!rejected.body.message.includes("private-provider-url-and-token"));
     assert.equal(await prisma.message.count({ where: { conversationId: incoming.conversationId, direction: "OUTBOUND" } }), 0);
     providerRejects = false;
-    for (const mimeType of ["image/jpeg", "video/mp4"]) {
+    for (const mimeType of ["image/jpeg", "image/png", "video/mp4"]) {
       const res = await send(s.id, mimeType);
       assert.equal(res.statusCode, 200);
       const job = await prisma.messageAttachment.findUnique({ where: { messageId: res.body.id } });
@@ -462,9 +474,9 @@ dbTest("Instagram media controller sends private image/video capabilities and re
     }
     await prisma.message.update({ where: { id: incoming.id }, data: { createdAt: new Date(Date.now() - 25 * 3600000) } });
     assert.equal((await send(s.id)).statusCode, 409);
-    assert.equal(uploaded.mock.callCount(), 4);
-    assert.equal(preflightCount, 4);
-    assert.equal(post.mock.callCount(), 4);
+    assert.equal(uploaded.mock.callCount(), 5);
+    assert.equal(preflightCount, 5);
+    assert.equal(post.mock.callCount(), 5);
   } finally { config.WEBHOOK_BASE_URL = originalBase; await cleanup(s, stranger); }
 });
 
