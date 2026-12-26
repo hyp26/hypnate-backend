@@ -75,6 +75,49 @@ dbTest("Facebook parsing uses exact account/recipient IDs and preserves large st
   assert.equal(webhook.parseFacebookEvents(messageEvent(accountId, "12345", "old", Date.now() + 120000)).length, 0);
 });
 
+dbTest("Signed Messenger delivery reports safe aggregate diagnostics for accepted, duplicate and unowned messages", async t => {
+  const sellerRow = await seller(), c = credential();
+  const { logger } = require("../utils/logger");
+  const { ENV } = require("../config/env");
+  const logs: { message: string; meta: any }[] = [];
+  t.mock.method(logger, "info", (message: string, meta: any) => { logs.push({ message, meta }); });
+  t.mock.method(logger, "warn", (message: string, meta: any) => { logs.push({ message, meta }); });
+  t.mock.method(axios as any, "post", accepted);
+  t.mock.method(axios as any, "get", async () => ({ data: { first_name: "Test", last_name: "Customer" } }));
+  const privateText = "private-content-never-log";
+  const body = messageEvent(c.accountId, undefined, undefined, Date.now(), privateText);
+  const send = async (payload: any, valid = true) => {
+    const rawBody = Buffer.from(JSON.stringify(payload));
+    const signature = "sha256=" + crypto.createHmac("sha256", valid ? ENV.FACEBOOK_APP_SECRET : "wrong-secret").update(rawBody).digest("hex");
+    const res = response();
+    await webhook.receiveFacebookWebhook({ body: payload, rawBody, get: () => signature, app: { get: () => null } }, res);
+    return res.statusCode;
+  };
+  const lastProcessed = () => logs.filter(x => x.message === "Facebook webhook processed").slice(-1)[0]?.meta;
+  try {
+    await lifecycle.connectFacebookAccount(sellerRow.id, c);
+    assert.equal(await send(body, false), 403);
+    assert.equal(logs.slice(-1)[0]?.meta.reason, "signature_mismatch");
+    assert.equal(await send(body), 200);
+    assert.equal(lastProcessed().parsed, 1);
+    assert.equal(lastProcessed().saved, 1);
+    assert.equal(await send(body), 200);
+    assert.equal(lastProcessed().duplicate, 1);
+    assert.equal(lastProcessed().saved, 0);
+    assert.equal(await send(messageEvent(uniqueId())), 200);
+    assert.equal(lastProcessed().inactiveOrUnknownOwner, 1);
+    const unsupported = messageEvent(c.accountId);
+    unsupported.entry[0].messaging[0].recipient.id = uniqueId();
+    assert.equal(await send(unsupported), 200);
+    assert.equal(logs.filter(x => x.message === "Facebook webhook verified").slice(-1)[0]?.meta.invalidIdentity, 1);
+    const logged = JSON.stringify(logs);
+    assert.ok(!logged.includes(privateText));
+    assert.ok(!logged.includes(c.accountId));
+    assert.ok(!logged.includes(c.token));
+    assert.ok(!logged.includes(body.entry[0].messaging[0].sender.id));
+  } finally { await cleanup(sellerRow); }
+});
+
 dbTest("OAuth state is session-bound, single-use and never stores the raw state", async t => {
   const s = await seller();
   try {
