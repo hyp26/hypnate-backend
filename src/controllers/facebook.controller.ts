@@ -57,7 +57,7 @@ export const facebookCallback = async (req: Request, res: Response) => {
       return redirect(res, returnTo, "error", "invalid_state");
     }
     const row = await prisma.$transaction(async tx => {
-      const where = { id: digest(state), sellerId: user.sellerId!, userId: user.id, pageId, expiresAt: { gt: new Date() } };
+      const where = { id: digest(state), sellerId: user.sellerId!, userId: user.id, expiresAt: { gt: new Date() } };
       const found = await tx.facebookOAuthState.findFirst({ where });
       if (!found) return null;
       // Atomic single-use consumption, including concurrent callback replay.
