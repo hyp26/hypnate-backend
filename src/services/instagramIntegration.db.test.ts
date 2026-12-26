@@ -391,17 +391,22 @@ dbTest("Instagram media controller sends private image/video capabilities and re
   const delivery = require("./instagramMediaDelivery.service");
   const config = require("../config/env").ENV;
   const originalBase = config.WEBHOOK_BASE_URL;
+  const originalMediaBase = config.INSTAGRAM_MEDIA_BASE_URL;
   config.WEBHOOK_BASE_URL = "https://api.example.test";
+  // Force the dedicated media origin, even when tests run off Render.
+  config.INSTAGRAM_MEDIA_BASE_URL = "https://media.example.test";
   const controller = require("../controllers/sendChatMedia.controller");
   const uploaded = t.mock.method(storage, "storePrivateChatMedia", async () => {});
   let preflightFails = false;
   let preflightCount = 0;
   t.mock.method(axios as any, "get", async (url: string, options: any) => {
-    if (!url.startsWith("https://api.example.test/")) return { data: { name: "Customer" } };
+    if (!url.startsWith("https://media.example.test/")) return { data: { name: "Customer" } };
     preflightCount++;
     assert.equal(options.maxRedirects, 0);
     const link = new URL(url);
-    assert.equal(delivery.verifyInstagramMediaDelivery(link.pathname.split("/").pop(), link.searchParams.get("expires"), link.searchParams.get("sig")), true);
+    const [expiry, signature, file] = link.pathname.split("/").slice(-3);
+    assert.equal(link.search, "");
+    assert.equal(delivery.verifyInstagramMediaDelivery(file, expiry, signature), true);
     if (preflightFails) return { status: 200, headers: { "content-type": "text/html" }, data: Buffer.from("proxy challenge") };
     const video = link.pathname.endsWith(".mp4");
     const png = link.pathname.endsWith(".png");
@@ -426,9 +431,11 @@ dbTest("Instagram media controller sends private image/video capabilities and re
     }
     const media = image ? image[0] : video;
     const link = new URL(media.payload.url);
-    assert.equal(link.origin, "https://api.example.test");
+    assert.equal(link.origin, "https://media.example.test");
     assert.equal(media.type, link.pathname.endsWith(".mp4") ? "video" : "image");
-    assert.equal(delivery.verifyInstagramMediaDelivery(link.pathname.split("/").pop(), link.searchParams.get("expires"), link.searchParams.get("sig")), true);
+    const [expiry, signature, file] = link.pathname.split("/").slice(-3);
+    assert.equal(link.search, "");
+    assert.equal(delivery.verifyInstagramMediaDelivery(file, expiry, signature), true);
     assert.equal(options.timeout, 30000);
     deliveryCalls++;
     if (providerRejects) throw { isAxiosError: true, response: { status: 400, data: { error: { code: 100, error_subcode: 2018007, message: "private-provider-url-and-token" } } } };
@@ -470,14 +477,18 @@ dbTest("Instagram media controller sends private image/video capabilities and re
       assert.equal(job.mimeType, mimeType);
       assert.equal(job.sourceSellerId, s.id);
       assert.ok(job.storageKey.startsWith("hypnate-private-chat/"));
-      assert.ok(!JSON.stringify(res.body).includes("api.example.test"));
+      assert.ok(!JSON.stringify(res.body).includes("media.example.test"));
     }
     await prisma.message.update({ where: { id: incoming.id }, data: { createdAt: new Date(Date.now() - 25 * 3600000) } });
     assert.equal((await send(s.id)).statusCode, 409);
     assert.equal(uploaded.mock.callCount(), 5);
     assert.equal(preflightCount, 5);
     assert.equal(post.mock.callCount(), 5);
-  } finally { config.WEBHOOK_BASE_URL = originalBase; await cleanup(s, stranger); }
+  } finally {
+    config.WEBHOOK_BASE_URL = originalBase;
+    config.INSTAGRAM_MEDIA_BASE_URL = originalMediaBase;
+    await cleanup(s, stranger);
+  }
 });
 
 after(async () => { if (prisma) await prisma.$disconnect(); });
