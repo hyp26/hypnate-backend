@@ -64,6 +64,7 @@ jobs:
           node --test --test-concurrency=1 \
             dist/middleware/authMiddleware.test.js \
             dist/services/chatAttachment.test.js \
+            dist/services/messaging/chatMedia.test.js \
             dist/services/chatAttachment.db.test.js \
             dist/controllers/channel.controller.telegram.db.test.js \
             dist/controllers/webhook/telegram/incoming.controller.test.js \

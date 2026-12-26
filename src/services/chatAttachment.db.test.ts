@@ -101,3 +101,102 @@ dbTest("WhatsApp queues a document atomically under the normalized phone owner a
     await clean(other.id);
   }
 });
+
+dbTest("both channel webhooks queue fresh videos and preserve captions", async () => {
+  for (const platform of ["TELEGRAM", "WHATSAPP"]) {
+    const seller = await prisma.seller.create({ data: { businessName: "video-" + platform + stamp } });
+    try {
+      const phone = stamp + "567";
+      const conn = await prisma.channelConnection.create({ data: {
+        sellerId: seller.id, platform, isActive: true, accessToken: "test-token",
+        ...(platform === "WHATSAPP" ? { metadata: { phoneNumberIds: [phone] } } : {}),
+      } });
+      if (platform === "WHATSAPP") await prisma.$transaction(async (tx: any) => ownership.syncConnectionOwnership(tx, {
+        id: conn.id, sellerId: seller.id, metadata: { phoneNumberIds: [phone] },
+      }, "media-waba"));
+      const res = response();
+      if (platform === "TELEGRAM") {
+        await telegram.processTelegramWebhook({ params: { sellerId: String(seller.id) }, app, body: {
+          update_id: 5555, message: { message_id: 77, chat: { id: 9876 }, video: { file_id: "valid_video", file_size: 128 }, caption: "Video caption" },
+        } }, res);
+      } else {
+        await whatsapp.receiveMessage({ app, body: { entry: [{ changes: [{ value: {
+          metadata: { phone_number_id: phone }, contacts: [{ wa_id: "919999999999", profile: { name: "Test" } }],
+          messages: [{ id: "wamid.video." + stamp, from: "919999999999", type: "video", video: { id: "12345678", caption: "Video caption" } }],
+        } }] }] } }, res);
+      }
+      assert.equal(res.statusCode, 200);
+      const job = await prisma.messageAttachment.findFirst({ where: { sourceSellerId: seller.id }, include: { message: true } });
+      assert.ok(job);
+      assert.equal(job.kind, "video");
+      assert.equal(job.message.text, "Video caption");
+      assert.equal(job.status, "PENDING");
+    } finally { await clean(seller.id); }
+  }
+});
+
+dbTest("outbound media uses exact owner channel, persists private READY attachment only after confirmed send", async () => {
+  const storage = require("./chatMediaStorage.service");
+  const provider = require("./messaging/chatMedia.service");
+  const cryptoService = require("./crypto.service");
+  const controller = require("../controllers/sendChatMedia.controller");
+  const originalStore = storage.storePrivateChatMedia;
+  const originalSend = provider.sendChatMedia;
+  let stores = 0, sends = 0;
+  try {
+    storage.storePrivateChatMedia = async () => { stores++; };
+    for (const platform of ["TELEGRAM", "WHATSAPP"]) {
+      const seller = await prisma.seller.create({ data: { businessName: "outbound-" + platform + stamp } });
+      const stranger = await prisma.seller.create({ data: { businessName: "stranger-" + platform + stamp } });
+      try {
+        const phone = stamp + "789";
+        const token = platform === "TELEGRAM" ? "1234:valid-token" : "whatsapp-test-token";
+        const conn = await prisma.channelConnection.create({ data: {
+          sellerId: seller.id, platform, isActive: true, accessToken: cryptoService.encrypt(token),
+          ...(platform === "WHATSAPP" ? { metadata: { phoneNumberIds: [phone] } } : {}),
+        } });
+        if (platform === "WHATSAPP") await prisma.$transaction(async (tx: any) => ownership.syncConnectionOwnership(tx, {
+          id: conn.id, sellerId: seller.id, metadata: { phoneNumberIds: [phone] },
+        }, "media-waba"));
+        const thread = platform === "TELEGRAM" ? String(conn.id) : phone;
+        const conversation = await prisma.conversation.create({ data: {
+          sellerId: seller.id, platform, externalThreadId: thread, externalUserId: "9876", customerName: "Test",
+        } });
+        const file = { mimetype: "image/jpeg", originalname: "photo.jpg", buffer: Buffer.from([255,216,255,1]) };
+        const request = (requester: number) => ({ user: { sellerId: requester }, params: { id: String(conversation.id) }, file, body: { caption: "Product photo" }, app });
+        const makeRes = () => {
+          const result: any = { statusCode: 200 };
+          result.status = (code: number) => { result.statusCode = code; return result; };
+          result.json = (body: any) => { result.body = body; return result; };
+          return result;
+        };
+        const beforeStores = stores;
+        const denied = makeRes();
+        await controller.sendConversationMedia(request(stranger.id), denied);
+        assert.equal(denied.statusCode, 404);
+        assert.equal(stores, beforeStores);
+        provider.sendChatMedia = async (p: string, t: string, source: string, target: string, media: any) => {
+          sends++;
+          assert.equal(p, platform); assert.equal(t, token); assert.equal(source, thread); assert.equal(target, "9876");
+          assert.equal(media.caption, "Product photo");
+          return platform === "TELEGRAM" ? "88" : "wamid.outbound." + stamp;
+        };
+        const accepted = makeRes();
+        await controller.sendConversationMedia(request(seller.id), accepted);
+        assert.equal(accepted.statusCode, 200);
+        const saved = await prisma.messageAttachment.findFirst({ where: { sourceSellerId: seller.id }, include: { message: true } });
+        assert.ok(saved);
+        assert.equal(saved.status, "READY"); assert.equal(saved.message.direction, "OUTBOUND");
+        assert.equal(saved.message.sender, "SELLER"); assert.equal(saved.sourceConnectionId, conn.id);
+        assert.ok(await access.findAuthorizedAttachment(seller.id, conversation.id, saved.messageId));
+        assert.equal(await access.findAuthorizedAttachment(stranger.id, conversation.id, saved.messageId), null);
+        provider.sendChatMedia = async () => { throw new Error("simulated timeout"); };
+        const failed = makeRes();
+        await controller.sendConversationMedia(request(seller.id), failed);
+        assert.equal(failed.statusCode, 502);
+        assert.equal(await prisma.message.count({ where: { conversationId: conversation.id } }), 1);
+      } finally { await clean(seller.id); await clean(stranger.id); }
+    }
+    assert.equal(sends, 2);
+  } finally { storage.storePrivateChatMedia = originalStore; provider.sendChatMedia = originalSend; }
+});
