@@ -69,3 +69,8 @@ export function instagramAttachment(message: Record<string, unknown>): IncomingA
     declaredSize: null,
   };
 }
+
+export function facebookAttachment(message: Record<string, unknown>): IncomingAttachment | undefined {
+  const attachment = instagramAttachment(message);
+  return attachment ? { ...attachment, fileName: attachment.fileName.replace("instagram-", "facebook-") } : undefined;
+}

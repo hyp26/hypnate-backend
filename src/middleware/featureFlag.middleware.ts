@@ -79,6 +79,7 @@ export const MAINTENANCE_EXEMPT_EXACT_PATHS: ReadonlyArray<string> = [
   "/api/health",
   "/api/billing/webhook",
   "/api/webhooks/instagram",
+  "/api/webhooks/facebook",
 ];
 
 export const MAINTENANCE_MODE_BODY = {

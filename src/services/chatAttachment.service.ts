@@ -1,3 +1,4 @@
+import { resolveFacebookOwner } from "./facebookOwnership.service";
 import axios from "axios";
 import crypto from "crypto";
 import type { MessageAttachment } from "@prisma/client";
@@ -87,6 +88,10 @@ async function getSourceCredential(job: MessageAttachment): Promise<string | nul
       const owner = await resolveInstagramOwner(tx, job.sourceThreadId);
       if (!owner || owner.connection.id !== job.sourceConnectionId || owner.connection.sellerId !== job.sourceSellerId ||
           owner.tokenExpiresAt.getTime() <= Date.now()) return null;
+    } else if (job.platform === "FACEBOOK") {
+      const owner = await resolveFacebookOwner(tx, job.sourceThreadId);
+      if (!owner || owner.connection.id !== job.sourceConnectionId || owner.connection.sellerId !== job.sourceSellerId ||
+          (owner.tokenExpiresAt !== null && owner.tokenExpiresAt.getTime() <= Date.now())) return null;
     } else if (job.platform !== "TELEGRAM" || job.sourceThreadId !== String(job.sourceConnectionId)) {
       return null;
     }
@@ -102,7 +107,7 @@ const jsonConfig = { timeout: 10000, maxRedirects: 0, maxContentLength: 65536 };
 const bytesConfig = { timeout: 15000, maxRedirects: 0, maxContentLength: MAX_CHAT_ATTACHMENT_BYTES, responseType: "arraybuffer" as const };
 async function downloadProviderAttachment(job: MessageAttachment, token: string) {
   if (job.declaredSize !== null && job.declaredSize > MAX_CHAT_ATTACHMENT_BYTES) throw new UnsupportedAttachment();
-  if (job.platform === "INSTAGRAM") {
+  if (job.platform === "INSTAGRAM" || job.platform === "FACEBOOK") {
     if (!job.providerFileId.startsWith("gcm:v1:")) throw new UnsupportedAttachment();
     const url = decrypt(job.providerFileId);
     if (!isInstagramMediaUrl(url)) throw new UnsupportedAttachment();

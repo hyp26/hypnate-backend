@@ -1,3 +1,4 @@
+import { sendFacebookConversationText, FacebookSendError } from "../services/facebookMessaging.service";
 import { sendInstagramConversationText, InstagramSendError } from "../services/instagramMessaging.service";
 import { Request, Response, NextFunction } from "express";
 import { Prisma } from "@prisma/client";
@@ -556,6 +557,26 @@ export const sendMessage = async (
         return res.status(503).json({ message: "Instagram send could not be confirmed" });
       }
     }
+    if (conversation.platform === "FACEBOOK") {
+      // Do not use the unlocked generic send path. The Facebook service
+      // reauthorizes access and holds the account/row locks through send.
+      if (type !== "text" || mediaUrl != null || metadata != null) {
+        return res.status(400).json({ message: "Facebook currently supports text replies only" });
+      }
+      try {
+        const message = await sendFacebookConversationText(sellerId, id, trimmedText);
+        await emitAuthorizedConversationEvents(req.app.get("io"), id, [
+          { event: "conversation_updated", payload: { conversationId: id, conversation: null }, toSellerRoom: true, refreshConversationInPayload: true },
+          { event: "new_message", payload: message },
+        ]);
+        return res.json(message);
+      } catch (error) {
+        if (error instanceof FacebookSendError) return res.status(error.status).json({ message: error.message });
+        // No provider payload, credentials, or Axios diagnostics in logs.
+        return res.status(503).json({ message: "Facebook send could not be confirmed" });
+      }
+    }
+
 
     /*
      * HYP-002-08:

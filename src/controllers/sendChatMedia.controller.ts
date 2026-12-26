@@ -1,3 +1,5 @@
+import { authorizeFacebookReply, FacebookSendError } from "../services/facebookMessaging.service";
+import { sendFacebookMedia } from "../services/facebookApi.service";
 import { Request, Response } from "express";
 import crypto from "crypto";
 import prisma from "../prisma/client";
@@ -21,6 +23,7 @@ const unavailable = { message: "Conversation or active channel not found" };
 
 export const sendConversationMedia = async (req: Request, res: Response) => {
   let stage = "authorization";
+  let mediaChannel = "Instagram";
   try {
     const sellerId = await getSellerId(req);
     if (!sellerId) return res.status(401).json({ message: "Unauthorized" });
@@ -48,13 +51,19 @@ export const sendConversationMedia = async (req: Request, res: Response) => {
     }
     const name = safeAttachmentFilename(file.originalname, "attachment." + verified.extension);
     const first = await prisma.$transaction(tx => resolveConversationAccess(tx, id, sellerId));
-    if (!first || !["WHATSAPP", "TELEGRAM", "INSTAGRAM"].includes(first.conversation.platform) || !first.conversation.externalThreadId) {
+    if (!first || !["WHATSAPP", "TELEGRAM", "INSTAGRAM", "FACEBOOK"].includes(first.conversation.platform) || !first.conversation.externalThreadId) {
       return res.status(404).json(unavailable);
     }
 
     if (first.conversation.platform === "INSTAGRAM") {
       if (caption) return res.status(400).json({ message: "Send Instagram captions as a separate text message" });
       await prisma.$transaction(tx => authorizeInstagramReply(tx, sellerId, id));
+    }
+
+    if (first.conversation.platform === "FACEBOOK") {
+      mediaChannel = "Facebook";
+      if (caption) return res.status(400).json({ message: "Send Facebook captions as a separate text message" });
+      await prisma.$transaction(tx => authorizeFacebookReply(tx, sellerId, id));
     }
 
     // Stage bytes privately before delivery. Only Instagram receives a short-lived
@@ -70,7 +79,7 @@ export const sendConversationMedia = async (req: Request, res: Response) => {
     // Verify Meta can fetch the actual staged object from the public API
     // before beginning a non-idempotent delivery. No message is sent on failure.
     stage = "media_preparation";
-    const instagramUrl = first.conversation.platform === "INSTAGRAM"
+    const instagramUrl = ["INSTAGRAM", "FACEBOOK"].includes(first.conversation.platform)
       ? await prepareInstagramMediaDelivery(storageKey, file.buffer) : null;
 
     stage = "delivery_authorization";
@@ -96,6 +105,10 @@ export const sendConversationMedia = async (req: Request, res: Response) => {
         const { owner, access: current } = await authorizeInstagramReply(tx, sellerId, id);
         if (current.ownerSellerId !== access.ownerSellerId) return null;
         connectionId = owner.connection.id;
+      } else if (conversation.platform === "FACEBOOK") {
+        const { owner, access: current } = await authorizeFacebookReply(tx, sellerId, id);
+        if (current.ownerSellerId !== access.ownerSellerId) return null;
+        connectionId = owner.connection.id;
       } else {
         connectionId = Number(thread);
         if (!Number.isSafeInteger(connectionId) || connectionId <= 0) return null;
@@ -113,6 +126,8 @@ export const sendConversationMedia = async (req: Request, res: Response) => {
       stage = "provider_send";
       const externalMessageId = conversation.platform === "INSTAGRAM"
         ? await sendInstagramMedia(thread, conversation.externalUserId, token, kind, instagramUrl!)
+        : conversation.platform === "FACEBOOK"
+        ? await sendFacebookMedia(thread, conversation.externalUserId, token, kind, instagramUrl!)
         : await sendChatMedia(conversation.platform, token, thread,
           conversation.externalUserId, { kind, mimeType: verified.mimeType, fileName: name, bytes: file.buffer, caption });
       stage = "message_persistence";
@@ -144,13 +159,13 @@ export const sendConversationMedia = async (req: Request, res: Response) => {
     } catch { logger.warn("Media message realtime notification not confirmed"); }
     return res.json(message);
   } catch (error) {
-    if (error instanceof InstagramSendError) return res.status(error.status).json({ message: error.message });
+    if (error instanceof InstagramSendError || error instanceof FacebookSendError) return res.status(error.status).json({ message: error.message });
     if (error instanceof InstagramMediaPreparationError) {
       logger.warn("Instagram media URL preflight failed", { issue: error.issue, httpStatus: error.httpStatus });
       const reason = error.issue === "configuration" ? "HTTPS media URL is not configured" :
         error.issue === "invalid_response" ? "media URL did not return the expected file" :
         "media URL could not be reached" + (error.httpStatus ? " (HTTP " + error.httpStatus + ")" : "");
-      return res.status(503).json({ message: "Instagram: " + reason + ". No message was sent." });
+      return res.status(503).json({ message: mediaChannel + ": " + reason + ". No message was sent." });
     }
     if (error instanceof InstagramMediaApiError) {
       logger.warn("Instagram Send API media request failed", { outcome: error.outcome, httpStatus: error.httpStatus,
