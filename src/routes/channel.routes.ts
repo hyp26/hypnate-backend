@@ -15,7 +15,15 @@ import { verifyToken } from "../middleware/authMiddleware";
 import { requirePlanFeature } from "../middleware/plan.middleware";
 
 
+import { startInstagramOAuth, instagramCallback, getInstagramStatus, validateInstagramConnection, disconnectInstagramConnection } from "../controllers/instagram.controller";
+
 const router = Router();
+
+router.post("/instagram/connect", verifyToken, requirePlanFeature("instagramMessaging"), startInstagramOAuth);
+router.get("/instagram/callback", verifyToken, requirePlanFeature("instagramMessaging"), instagramCallback);
+router.get("/instagram/status", verifyToken, requirePlanFeature("commerceWorkspace"), getInstagramStatus);
+router.post("/instagram/validate", verifyToken, requirePlanFeature("instagramMessaging"), validateInstagramConnection);
+router.post("/instagram/disconnect", verifyToken, disconnectInstagramConnection);
 
 router.post(
   "/telegram",

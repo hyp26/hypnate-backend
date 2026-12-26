@@ -40,6 +40,7 @@ import adminRoutes from "./routes/admin.routes";
 // Webhooks
 import telegramWebhookRoutes from "./routes/webhook/telegram";
 import messageRoutes from "./routes/webhook/message.routes";
+import instagramWebhookRoutes from "./routes/webhook/instagram";
 import whatsappWebhookRoutes from "./routes/webhook/whatsapp";
 
 // Middleware
@@ -133,6 +134,7 @@ app.use(
 
       if (
         url.startsWith("/api/webhooks/whatsapp") ||
+        url.split("?")[0].replace(/\/$/, "") === "/api/webhooks/instagram" ||
         url.startsWith("/api/billing/webhook")
       ) {
         (req as typeof req & { rawBody?: Buffer }).rawBody =
@@ -309,6 +311,8 @@ app.use(
   "/api/webhooks/whatsapp",
   whatsappWebhookRoutes
 );
+
+app.use("/api/webhooks/instagram", instagramWebhookRoutes);
 
 app.use(
   "/api/messages",

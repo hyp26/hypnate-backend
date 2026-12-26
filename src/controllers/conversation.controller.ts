@@ -1,3 +1,4 @@
+import { sendInstagramConversationText, InstagramSendError } from "../services/instagramMessaging.service";
 import { Request, Response, NextFunction } from "express";
 import { Prisma } from "@prisma/client";
 import prisma from "../prisma/client";
@@ -535,6 +536,26 @@ export const sendMessage = async (
 
     const conversation = access.conversation;
     const ownerSellerId = access.ownerSellerId;
+
+    if (conversation.platform === "INSTAGRAM") {
+      // Do not use the unlocked generic send path. The Instagram service
+      // reauthorizes access and holds the account/row locks through send.
+      if (type !== "text" || mediaUrl != null || metadata != null) {
+        return res.status(400).json({ message: "Instagram currently supports text replies only" });
+      }
+      try {
+        const message = await sendInstagramConversationText(sellerId, id, trimmedText);
+        await emitAuthorizedConversationEvents(req.app.get("io"), id, [
+          { event: "conversation_updated", payload: { conversationId: id, conversation: null }, toSellerRoom: true, refreshConversationInPayload: true },
+          { event: "new_message", payload: message },
+        ]);
+        return res.json(message);
+      } catch (error) {
+        if (error instanceof InstagramSendError) return res.status(error.status).json({ message: error.message });
+        // No provider payload, credentials, or Axios diagnostics in logs.
+        return res.status(503).json({ message: "Instagram send could not be confirmed" });
+      }
+    }
 
     /*
      * HYP-002-08:

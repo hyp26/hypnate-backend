@@ -5,6 +5,7 @@ import {
   resolveActiveOwner,
   PhoneOwnershipError,
 } from "./whatsappOwnership.service";
+import { instagramId, lockInstagramAccount, resolveInstagramOwner } from "./instagramOwnership.service";
 import { acquireConversationRowLock } from "./conversationLock.service";
 
 export type ConversationAccessResult = {
@@ -69,6 +70,11 @@ export const resolveConversationAccess = async (
     await acquirePhoneNumberLock(tx, phoneNumberId);
   }
 
+  if (initial.platform === "INSTAGRAM") {
+    if (!instagramId(initial.externalThreadId)) return null;
+    await lockInstagramAccount(tx, initial.externalThreadId);
+  }
+
   // Serializes authorization with share creation and revocation.
   const locked = await acquireConversationRowLock(tx, conversationId);
 
@@ -112,6 +118,14 @@ export const resolveConversationAccess = async (
     if (current.sellerId !== owner.sellerId) {
       return null;
     }
+  }
+
+  if (current.platform === "INSTAGRAM") {
+    // Inactive reservations retain their historical conversation access,
+    // but an unverified/ambiguous legacy row cannot authorize anything.
+    if (!instagramId(current.externalThreadId)) return null;
+    const owner = await resolveInstagramOwner(tx, current.externalThreadId, false);
+    if (!owner || owner.connection.sellerId !== current.sellerId) return null;
   }
 
   if (requesterSellerId === current.sellerId) {
