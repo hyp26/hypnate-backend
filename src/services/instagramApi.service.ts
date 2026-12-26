@@ -110,3 +110,30 @@ export async function sendInstagramText(accountId: string, recipient: string, to
     return data.message_id as string;
   });
 }
+
+/** The scoped sender ID comes only from a verified inbound event for this account. */
+export async function instagramCustomerName(customerId: string, token: string): Promise<string | null> {
+  return safe(async () => {
+    if (!instagramId(customerId)) throw new InstagramProviderError();
+    const { data } = await axios.get(`${graph()}/${customerId}`, {
+      ...options(token), timeout: 4000, params: { fields: "name,username" },
+    });
+    const name = typeof data?.name === "string" ? data.name.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 120) : "";
+    if (name && name !== "Instagram customer") return name;
+    return typeof data?.username === "string" && /^[A-Za-z0-9._]{1,30}$/.test(data.username)
+      ? "@" + data.username : null;
+  });
+}
+
+export async function sendInstagramMedia(accountId: string, recipient: string, token: string,
+  kind: "image" | "video", url: string) {
+  return safe(async () => {
+    if (!instagramId(accountId) || !instagramId(recipient)) throw new InstagramProviderError();
+    const { data } = await axios.post(`${graph()}/${accountId}/messages`, {
+      recipient: { id: recipient }, message: { attachment: { type: kind, payload: { url } } },
+    }, options(token));
+    if (typeof data?.message_id !== "string" || !data.message_id || data.message_id.length > 512 ||
+        data.recipient_id !== recipient) throw new InstagramProviderError();
+    return data.message_id as string;
+  });
+}

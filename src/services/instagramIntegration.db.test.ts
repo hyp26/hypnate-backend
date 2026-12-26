@@ -192,6 +192,7 @@ dbTest("Disconnect failure durably disables inbound processing; confirmed retry 
 dbTest("Inbound Instagram messages deduplicate concurrently and are isolated to the verified owner", async t => {
   const s = await seller(), stranger = await seller(), c = credential();
   t.mock.method(axios as any, "post", accepted);
+  t.mock.method(axios as any, "get", async () => ({ data: { name: "Test customer", username: "test_customer" } }));
   try {
     await lifecycle.connectInstagramAccount(s.id, c);
     const event = webhook.parseInstagramEvents(messageEvent(c.accountId))[0];
@@ -217,6 +218,7 @@ dbTest("Text sends persist confirmed provider IDs, deduplicate echoes, and rejec
     assert.deepEqual(body, { recipient: { id: customer }, message: { text: "Reply" } });
     return { data: { message_id: outboundMid, recipient_id: customer } };
   });
+  t.mock.method(axios as any, "get", async () => ({ data: { name: "Test customer", username: "test_customer" } }));
   try {
     await lifecycle.connectInstagramAccount(s.id, c);
     const incoming = await webhook.persistInstagramEvent(webhook.parseInstagramEvents(messageEvent(c.accountId, customer))[0]);
@@ -236,6 +238,7 @@ dbTest("Provider failures never record successful outbound messages, and downgra
     if (url.endsWith("/subscribed_apps")) return accepted();
     throw new Error("simulated token-sensitive Axios failure");
   });
+  t.mock.method(axios as any, "get", async () => ({ data: { name: "Test customer", username: "test_customer" } }));
   try {
     await lifecycle.connectInstagramAccount(s.id, c);
     const incoming = await webhook.persistInstagramEvent(webhook.parseInstagramEvents(messageEvent(c.accountId))[0]);
@@ -250,6 +253,7 @@ dbTest("Provider failures never record successful outbound messages, and downgra
 dbTest("Instagram authorization fails closed for legacy rows and revoked shares; realtime is tenant-scoped", async t => {
   const s = await seller(), recipient = await seller(), stranger = await seller(), c = credential();
   t.mock.method(axios as any, "post", accepted);
+  t.mock.method(axios as any, "get", async () => ({ data: { name: "Test customer", username: "test_customer" } }));
   try {
     const legacy = await prisma.conversation.create({ data: { sellerId: stranger.id, platform: "INSTAGRAM",
       customerName: "Unverified", externalUserId: "111", externalThreadId: c.accountId } });
@@ -308,6 +312,132 @@ dbTest("Instagram revalidation refreshes a near-expiry token and preserves accou
     assert.equal(cryptoService.decrypt(owner.connection.accessToken), "refreshed-token");
     assert.ok(owner.tokenExpiresAt > c.expiresAt);
   } finally { await cleanup(s); }
+});
+
+dbTest("Instagram sender identity is scoped to the inbound sender; placeholder is repaired after a temporary profile failure", async t => {
+  const s = await seller(), c = credential(), customer = "12345678901234567890";
+  t.mock.method(axios as any, "post", accepted);
+  let fail = true;
+  const get = t.mock.method(axios as any, "get", async (url: string, options: any) => {
+    assert.ok(url.endsWith("/" + customer));
+    assert.equal(options.headers.Authorization, "Bearer " + c.token);
+    assert.deepEqual(options.params, { fields: "name,username" });
+    if (fail) throw new Error("profile temporarily unavailable");
+    return { data: { name: "Actual Customer", username: "actual_customer" } };
+  });
+  try {
+    await lifecycle.connectInstagramAccount(s.id, c);
+    const first = await webhook.persistInstagramEvent(webhook.parseInstagramEvents(messageEvent(c.accountId, customer))[0]);
+    assert.equal((await prisma.conversation.findUnique({ where: { id: first.conversationId } })).customerName, "Instagram customer");
+    fail = false;
+    const event = webhook.parseInstagramEvents(messageEvent(c.accountId, customer))[0];
+    await webhook.persistInstagramEvent(event);
+    assert.equal((await prisma.conversation.findUnique({ where: { id: first.conversationId } })).customerName, "Actual Customer");
+    assert.equal(await webhook.persistInstagramEvent(event), null);
+    await webhook.persistInstagramEvent(webhook.parseInstagramEvents(messageEvent(c.accountId, customer))[0]);
+    assert.equal(get.mock.callCount(), 2);
+  } finally { await cleanup(s); }
+});
+
+dbTest("Instagram inbound image/video references are encrypted and scoped to the original account", async t => {
+  const s = await seller(), c = credential();
+  t.mock.method(axios as any, "post", accepted);
+  const storage = require("./chatMediaStorage.service");
+  const archive = require("./chatAttachment.service");
+  const savedBytes = t.mock.method(storage, "storePrivateChatMedia", async () => {});
+  let downloadKind = "image";
+  const get = t.mock.method(axios as any, "get", async (url: string, options: any) => {
+    if (!url.startsWith("https://lookaside.fbsbx.com/")) return { data: { username: "customer_handle" } };
+    assert.equal(options.headers, undefined);
+    assert.equal(options.maxRedirects, 0);
+    return { data: downloadKind === "video" ? Buffer.from("000000186674797069736f6d0000000069736f6d6d703432", "hex") : Buffer.from([255,216,255,1]) };
+  });
+  try {
+    await lifecycle.connectInstagramAccount(s.id, c);
+    for (const kind of ["image", "video"]) {
+      const body = messageEvent(c.accountId);
+      const url = "https://lookaside.fbsbx.com/ig_messaging_cdn/?asset_id=123";
+      const raw: any = body.entry[0].messaging[0].message;
+      delete raw.text;
+      raw.attachments = [{ type: kind, payload: { url } }];
+      const event = webhook.parseInstagramEvents(body)[0];
+      const saved = await webhook.persistInstagramEvent(event);
+      const job = await prisma.messageAttachment.findUnique({ where: { messageId: saved.id } });
+      assert.equal(saved.type, kind);
+      assert.equal(saved.metadata.chatAttachment.kind, kind);
+      assert.ok(!JSON.stringify(saved).includes(url));
+      assert.equal(job.platform, "INSTAGRAM");
+      assert.equal(job.sourceSellerId, s.id);
+      assert.equal(job.sourceThreadId, c.accountId);
+      assert.equal(job.status, "PENDING");
+      assert.notEqual(job.providerFileId, url);
+      assert.equal(cryptoService.decrypt(job.providerFileId), url);
+      downloadKind = kind;
+      const archived = await archive.archiveChatAttachment(job);
+      assert.equal(archived.mimeType, kind === "video" ? "video/mp4" : "image/jpeg");
+      assert.ok(archived.storageKey.startsWith("hypnate-private-chat/"));
+      await assert.rejects(archive.archiveChatAttachment({ ...job, sourceSellerId: -1 }));
+      assert.equal((await prisma.conversation.findUnique({ where: { id: saved.conversationId } })).customerName, "@customer_handle");
+    }
+    assert.equal(savedBytes.mock.callCount(), 2);
+    assert.equal(get.mock.callCount(), 3);
+  } finally { await cleanup(s); }
+});
+
+dbTest("Instagram media controller sends private image/video capabilities and rejects captions, unauthorized sellers and expired windows", async t => {
+  const s = await seller(), stranger = await seller(), c = credential();
+  const customer = "12345678901234567890";
+  const storage = require("./chatMediaStorage.service");
+  const delivery = require("./instagramMediaDelivery.service");
+  const config = require("../config/env").ENV;
+  const originalBase = config.WEBHOOK_BASE_URL;
+  config.WEBHOOK_BASE_URL = "https://api.example.test";
+  const controller = require("../controllers/sendChatMedia.controller");
+  const uploaded = t.mock.method(storage, "storePrivateChatMedia", async () => {});
+  t.mock.method(axios as any, "get", async () => ({ data: { name: "Customer" } }));
+  let deliveryCalls = 0;
+  const post = t.mock.method(axios as any, "post", async (url: string, body: any) => {
+    if (url.endsWith("/subscribed_apps")) return accepted();
+    assert.ok(url.endsWith("/" + c.accountId + "/messages"));
+    assert.equal(body.recipient.id, customer);
+    const media = body.message.attachment;
+    assert.ok(["image", "video"].includes(media.type));
+    const link = new URL(media.payload.url);
+    assert.equal(link.origin, "https://api.example.test");
+    assert.equal(delivery.verifyInstagramMediaDelivery(link.pathname.split("/").pop(), link.searchParams.get("expires"), link.searchParams.get("sig")), true);
+    deliveryCalls++;
+    return { data: { recipient_id: customer, message_id: "media-" + deliveryCalls } };
+  });
+  try {
+    await lifecycle.connectInstagramAccount(s.id, c);
+    const incoming = await webhook.persistInstagramEvent(webhook.parseInstagramEvents(messageEvent(c.accountId, customer))[0]);
+    const send = async (sellerId: number, mimeType = "image/jpeg", caption = "") => {
+      const bytes = mimeType === "video/mp4" ? Buffer.from("000000186674797069736f6d0000000069736f6d6d703432", "hex") : Buffer.from([255,216,255,1]);
+      const res = response();
+      await controller.sendConversationMedia({
+        user: { sellerId }, params: { id: String(incoming.conversationId) }, body: { caption },
+        file: { buffer: bytes, originalname: mimeType === "video/mp4" ? "video.mp4" : "image.jpg", mimetype: mimeType },
+        app: { get: () => null },
+      }, res);
+      return res;
+    };
+    assert.equal((await send(stranger.id)).statusCode, 404);
+    assert.equal((await send(s.id, "image/jpeg", "caption")).statusCode, 400);
+    for (const mimeType of ["image/jpeg", "video/mp4"]) {
+      const res = await send(s.id, mimeType);
+      assert.equal(res.statusCode, 200);
+      const job = await prisma.messageAttachment.findUnique({ where: { messageId: res.body.id } });
+      assert.equal(job.status, "READY");
+      assert.equal(job.mimeType, mimeType);
+      assert.equal(job.sourceSellerId, s.id);
+      assert.ok(job.storageKey.startsWith("hypnate-private-chat/"));
+      assert.ok(!JSON.stringify(res.body).includes("api.example.test"));
+    }
+    await prisma.message.update({ where: { id: incoming.id }, data: { createdAt: new Date(Date.now() - 25 * 3600000) } });
+    assert.equal((await send(s.id)).statusCode, 409);
+    assert.equal(uploaded.mock.callCount(), 2);
+    assert.equal(post.mock.callCount(), 3);
+  } finally { config.WEBHOOK_BASE_URL = originalBase; await cleanup(s, stranger); }
 });
 
 after(async () => { if (prisma) await prisma.$disconnect(); });

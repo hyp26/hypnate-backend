@@ -10,6 +10,9 @@ import { MAX_CHAT_ATTACHMENT_BYTES, safeAttachmentFilename } from "../services/c
 import { storePrivateChatMedia } from "../services/chatMediaStorage.service";
 import { decrypt } from "../services/crypto.service";
 import { sendChatMedia } from "../services/messaging/chatMedia.service";
+import { authorizeInstagramReply, InstagramSendError } from "../services/instagramMessaging.service";
+import { sendInstagramMedia } from "../services/instagramApi.service";
+import { instagramMediaDeliveryUrl } from "../services/instagramMediaDelivery.service";
 import { emitAuthorizedConversationEvents } from "../services/conversationRealtime.service";
 import { logger } from "../utils/logger";
 
@@ -44,13 +47,18 @@ export const sendConversationMedia = async (req: Request, res: Response) => {
     }
     const name = safeAttachmentFilename(file.originalname, "attachment." + verified.extension);
     const first = await prisma.$transaction(tx => resolveConversationAccess(tx, id, sellerId));
-    if (!first || !["WHATSAPP", "TELEGRAM"].includes(first.conversation.platform) || !first.conversation.externalThreadId) {
+    if (!first || !["WHATSAPP", "TELEGRAM", "INSTAGRAM"].includes(first.conversation.platform) || !first.conversation.externalThreadId) {
       return res.status(404).json(unavailable);
     }
 
-    // Stage bytes privately before making a delivery attempt. No signed
-    // URL is returned or supplied to the channel. A timeout can leave an
-    // unreferenced private object; do not delete when commit is uncertain.
+    if (first.conversation.platform === "INSTAGRAM") {
+      if (caption) return res.status(400).json({ message: "Send Instagram captions as a separate text message" });
+      await prisma.$transaction(tx => authorizeInstagramReply(tx, sellerId, id));
+    }
+
+    // Stage bytes privately before delivery. Only Instagram receives a short-lived
+    // server-signed capability, never the underlying Cloudinary URL.
+    // A timeout can leave an unreferenced private object; do not delete on uncertain commit.
     const storageKey = "hypnate-private-chat/" + crypto.randomBytes(32).toString("hex") + "." + verified.extension;
     try {
       await storePrivateChatMedia(storageKey, file.buffer);
@@ -76,6 +84,10 @@ export const sendConversationMedia = async (req: Request, res: Response) => {
         const owner = await resolveActiveOwner(tx, thread);
         if (owner.sellerId !== access.ownerSellerId) return null;
         connectionId = owner.connectionId;
+      } else if (conversation.platform === "INSTAGRAM") {
+        const { owner, access: current } = await authorizeInstagramReply(tx, sellerId, id);
+        if (current.ownerSellerId !== access.ownerSellerId) return null;
+        connectionId = owner.connection.id;
       } else {
         connectionId = Number(thread);
         if (!Number.isSafeInteger(connectionId) || connectionId <= 0) return null;
@@ -89,8 +101,11 @@ export const sendConversationMedia = async (req: Request, res: Response) => {
       // The bounded provider operation and durable message write occur
       // under the channel/conversation locks, so revocation or transfer
       // cannot silently rebind media to a different seller/bot.
-      const externalMessageId = await sendChatMedia(conversation.platform, decrypt(connection.accessToken), thread,
-        conversation.externalUserId, { kind, mimeType: verified.mimeType, fileName: name, bytes: file.buffer, caption });
+      const token = decrypt(connection.accessToken);
+      const externalMessageId = conversation.platform === "INSTAGRAM"
+        ? await sendInstagramMedia(thread, conversation.externalUserId, token, kind, instagramMediaDeliveryUrl(storageKey))
+        : await sendChatMedia(conversation.platform, token, thread,
+          conversation.externalUserId, { kind, mimeType: verified.mimeType, fileName: name, bytes: file.buffer, caption });
       const text = caption || (kind === "image" ? "[Image message]" : "[Video message]");
       const created = await tx.message.create({
         data: {
@@ -118,7 +133,8 @@ export const sendConversationMedia = async (req: Request, res: Response) => {
       ]);
     } catch { logger.warn("Media message realtime notification not confirmed"); }
     return res.json(message);
-  } catch {
+  } catch (error) {
+    if (error instanceof InstagramSendError) return res.status(error.status).json({ message: error.message });
     // Provider requests can contain bot tokens, credentials and bytes.
     // A lost response or database commit failure is ambiguous: do not
     // claim no delivery or automatically retry.
