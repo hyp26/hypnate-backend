@@ -1,5 +1,6 @@
 // Only supported, bounded inbound attachments are queued. No provider URL or
-// credential is ever accepted from a browser or persisted in the job.
+// credential is accepted from a browser. Instagram's signed CDN reference is
+// encrypted before the verified webhook persists its job.
 export type IncomingAttachment = {
   kind: "image" | "video" | "document";
   providerFileId: string;
@@ -42,3 +43,29 @@ export function whatsappAttachment(message: Record<string, unknown>): IncomingAt
 }
 
 export const attachmentDisplay = (reference: IncomingAttachment) => ({ kind: reference.kind, fileName: reference.fileName });
+
+export function isInstagramMediaUrl(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 8192) return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password &&
+      !url.port && !url.hash && (
+        url.hostname.endsWith(".cdninstagram.com") || url.hostname.endsWith(".fbcdn.net") ||
+        url.hostname === "lookaside.fbsbx.com" || url.hostname === "lookaside.instagram.com"
+      );
+  } catch { return false; }
+}
+
+// V1 supports one image/video per message. Documents, voice and other
+// attachment types remain unsupported; never download arbitrary URLs.
+export function instagramAttachment(message: Record<string, unknown>): IncomingAttachment | undefined {
+  if (!Array.isArray(message.attachments) || message.attachments.length !== 1) return undefined;
+  const attachment = object(message.attachments[0]);
+  const url = object(attachment.payload).url;
+  if ((attachment.type !== "image" && attachment.type !== "video") || !isInstagramMediaUrl(url)) return undefined;
+  return {
+    kind: attachment.type, providerFileId: url,
+    fileName: attachment.type === "image" ? "instagram-image.jpg" : "instagram-video.mp4",
+    declaredSize: null,
+  };
+}

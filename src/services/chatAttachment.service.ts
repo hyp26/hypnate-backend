@@ -6,7 +6,8 @@ import { ENV } from "../config/env";
 import { decrypt } from "./crypto.service";
 import { resolveConversationAccess } from "./conversationAccess.service";
 import { resolveActiveOwner } from "./whatsappOwnership.service";
-import { MAX_CHAT_ATTACHMENT_BYTES } from "./chatAttachmentReference.service";
+import { resolveInstagramOwner } from "./instagramOwnership.service";
+import { MAX_CHAT_ATTACHMENT_BYTES, isInstagramMediaUrl } from "./chatAttachmentReference.service";
 import { storePrivateChatMedia } from "./chatMediaStorage.service";
 import { logger } from "../utils/logger";
 
@@ -82,6 +83,10 @@ async function getSourceCredential(job: MessageAttachment): Promise<string | nul
     if (job.platform === "WHATSAPP") {
       const owner = await resolveActiveOwner(tx, job.sourceThreadId);
       if (owner.connectionId !== job.sourceConnectionId || owner.sellerId !== job.sourceSellerId) return null;
+    } else if (job.platform === "INSTAGRAM") {
+      const owner = await resolveInstagramOwner(tx, job.sourceThreadId);
+      if (!owner || owner.connection.id !== job.sourceConnectionId || owner.connection.sellerId !== job.sourceSellerId ||
+          owner.tokenExpiresAt.getTime() <= Date.now()) return null;
     } else if (job.platform !== "TELEGRAM" || job.sourceThreadId !== String(job.sourceConnectionId)) {
       return null;
     }
@@ -97,6 +102,14 @@ const jsonConfig = { timeout: 10000, maxRedirects: 0, maxContentLength: 65536 };
 const bytesConfig = { timeout: 15000, maxRedirects: 0, maxContentLength: MAX_CHAT_ATTACHMENT_BYTES, responseType: "arraybuffer" as const };
 async function downloadProviderAttachment(job: MessageAttachment, token: string) {
   if (job.declaredSize !== null && job.declaredSize > MAX_CHAT_ATTACHMENT_BYTES) throw new UnsupportedAttachment();
+  if (job.platform === "INSTAGRAM") {
+    if (!job.providerFileId.startsWith("gcm:v1:")) throw new UnsupportedAttachment();
+    const url = decrypt(job.providerFileId);
+    if (!isInstagramMediaUrl(url)) throw new UnsupportedAttachment();
+    // Authenticated webhook URLs are pre-signed. Never forward an account token to a CDN.
+    const data = await axios.get(url, bytesConfig);
+    return Buffer.from(data.data);
+  }
   if (job.platform === "TELEGRAM") {
     if (!/^\d+:[A-Za-z0-9_-]+$/.test(token) || !/^[A-Za-z0-9_-]{1,512}$/.test(job.providerFileId)) throw new UnsupportedAttachment();
     const info = await axios.get(

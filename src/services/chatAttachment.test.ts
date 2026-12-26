@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { telegramAttachment, whatsappAttachment, safeAttachmentFilename } from "./chatAttachmentReference.service";
+import { telegramAttachment, whatsappAttachment, safeAttachmentFilename, instagramAttachment, isInstagramMediaUrl } from "./chatAttachmentReference.service";
 import { classifyAttachmentBytes, isTelegramFilePath, isWhatsAppMediaUrl } from "./chatAttachment.service";
 
 test("only supported provider references are accepted", () => {
@@ -32,4 +32,33 @@ test("MP4 attachment classification verifies the container header and refuses ar
   assert.deepEqual(classifyAttachmentBytes("video", "clip.mp4", mp4), { mimeType: "video/mp4", extension: "mp4" });
   assert.throws(() => classifyAttachmentBytes("video", "clip.mp4", Buffer.from("<html>fake</html>")));
   assert.throws(() => classifyAttachmentBytes("video", "clip.mp4", Buffer.from("000000ff6674797069736f6d0000000069736f6d6d703432", "hex")));
+});
+
+test("Instagram attachments accept only single image/video from provider HTTPS CDN hosts", () => {
+  const url = "https://lookaside.fbsbx.com/ig_messaging_cdn/?asset_id=123";
+  assert.equal(instagramAttachment({ attachments: [{ type: "image", payload: { url } }] })?.kind, "image");
+  assert.equal(instagramAttachment({ attachments: [{ type: "video", payload: { url } }] })?.kind, "video");
+  for (const bad of ["http://lookaside.fbsbx.com/x", "https://lookaside.fbsbx.com.evil.test/x", "https://user:secret@lookaside.fbsbx.com/x", "https://127.0.0.1/x", "https://scontent.cdninstagram.com:444/x"]) {
+    assert.equal(isInstagramMediaUrl(bad), false);
+  }
+  assert.equal(instagramAttachment({ attachments: [{ type: "audio", payload: { url } }] }), undefined);
+  assert.equal(instagramAttachment({ attachments: [{ type: "image", payload: { url } }, { type: "image", payload: { url } }] }), undefined);
+});
+
+test("Instagram media capabilities expire and reject tampering", () => {
+  const config = require("../config/env").ENV;
+  const { instagramMediaDeliveryUrl, verifyInstagramMediaDelivery } = require("./instagramMediaDelivery.service");
+  const old = config.WEBHOOK_BASE_URL;
+  config.WEBHOOK_BASE_URL = "https://api.example.test";
+  try {
+    const file = "a".repeat(64) + ".mp4";
+    const now = Date.now();
+    const link = new URL(instagramMediaDeliveryUrl("hypnate-private-chat/" + file, now));
+    const exp = link.searchParams.get("expires"), sig = link.searchParams.get("sig");
+    assert.equal(verifyInstagramMediaDelivery(file, exp, sig, now), true);
+    assert.equal(verifyInstagramMediaDelivery(file, exp, sig, now + 300000), false);
+    assert.equal(verifyInstagramMediaDelivery("b".repeat(64) + ".mp4", exp, sig, now), false);
+    assert.equal(verifyInstagramMediaDelivery(file, exp, "0".repeat(64), now), false);
+    assert.equal(verifyInstagramMediaDelivery(file, String(Number(exp) + 1), sig, now), false);
+  } finally { config.WEBHOOK_BASE_URL = old; }
 });

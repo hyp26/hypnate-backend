@@ -5,6 +5,9 @@ import { ENV } from "../../../config/env";
 import { lockInstagramAccount, instagramId, resolveInstagramOwner } from "../../../services/instagramOwnership.service";
 import { acquireConversationRowLock } from "../../../services/conversationLock.service";
 import { emitAuthorizedConversationEvents } from "../../../services/conversationRealtime.service";
+import { instagramCustomerName } from "../../../services/instagramApi.service";
+import { decrypt, encrypt } from "../../../services/crypto.service";
+import { instagramAttachment, attachmentDisplay, IncomingAttachment } from "../../../services/chatAttachmentReference.service";
 
 const record = (value: unknown): Record<string, any> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, any> : {};
@@ -27,7 +30,7 @@ export const verifyInstagramWebhook = (req: Request, res: Response) => {
   return res.type("text/plain").send(challenge);
 };
 
-export type InstagramEvent = { accountId: string; customerId: string; mid: string; text: string; timestamp: Date; echo: boolean; type: string };
+export type InstagramEvent = { accountId: string; customerId: string; mid: string; text: string; timestamp: Date; echo: boolean; type: string; attachment?: IncomingAttachment };
 
 export function parseInstagramEvents(body: unknown): InstagramEvent[] {
   const root = record(body);
@@ -46,12 +49,13 @@ export function parseInstagramEvents(body: unknown): InstagramEvent[] {
           message.is_deleted === true || message.is_unsupported === true ||
           !Number.isSafeInteger(event.timestamp) || event.timestamp <= 0 || event.timestamp > Date.now() + 60000) continue;
       const hasAttachment = array(message.attachments).length > 0;
-      const type = "text";
+      const attachment = !echo ? instagramAttachment(message) : undefined;
+      const type = attachment?.kind ?? "text";
       const text = typeof message.text === "string" && message.text.trim()
-        ? message.text.slice(0, 10000) : hasAttachment ? "[Instagram attachment]" : "";
+        ? message.text.slice(0, 10000) : attachment ? `[Instagram ${attachment.kind} message]` : hasAttachment ? "[Instagram attachment]" : "";
       if (!text) continue;
       events.push({ accountId: entry.id, customerId: echo ? recipient : sender, mid: message.mid,
-        text, timestamp: new Date(Math.min(event.timestamp, Date.now())), echo, type });
+        text, timestamp: new Date(Math.min(event.timestamp, Date.now())), echo, type, attachment });
     }
   }
   return events;
@@ -82,11 +86,27 @@ export async function persistInstagramEvent(event: InstagramEvent) {
       select: { id: true },
     });
     if (duplicate) return null;
+    // Retry only placeholder names on a new inbound event. The provider may
+    // withhold profile information; a profile failure must not lose a message.
+    if (!event.echo && conversation.customerName === "Instagram customer" && owner.connection.accessToken && owner.tokenExpiresAt.getTime() > Date.now()) {
+      let name: string | null = null;
+      try { name = await instagramCustomerName(event.customerId, decrypt(owner.connection.accessToken)); } catch { /* optional profile */ }
+      if (name) await tx.conversation.update({ where: { id: conversation.id }, data: { customerName: name } });
+    }
+    const attachment = event.echo ? undefined : event.attachment;
     const message = await tx.message.create({ data: {
       conversationId: conversation.id, externalMessageId: event.mid,
       sender: event.echo ? "SELLER" : "CUSTOMER", direction: event.echo ? "OUTBOUND" : "INBOUND",
       type: event.type, text: event.text, status: event.echo ? "SENT" : "DELIVERED",
       isRead: event.echo, createdAt: event.timestamp,
+      ...(attachment ? {
+        metadata: { chatAttachment: attachmentDisplay(attachment) },
+        attachment: { create: {
+          platform: "INSTAGRAM", sourceSellerId: sellerId, sourceConnectionId: owner.connection.id,
+          sourceThreadId: event.accountId, providerFileId: encrypt(attachment.providerFileId),
+          kind: attachment.kind, fileName: attachment.fileName, declaredSize: attachment.declaredSize,
+        } },
+      } : {}),
     } });
     // Delayed webhooks must not rewind the displayed preview.
     if (!event.echo) {
