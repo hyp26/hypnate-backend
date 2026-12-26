@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import axios from "axios";
 import { telegramAttachment, whatsappAttachment, safeAttachmentFilename, instagramAttachment, isInstagramMediaUrl } from "./chatAttachmentReference.service";
 import { classifyAttachmentBytes, isTelegramFilePath, isWhatsAppMediaUrl } from "./chatAttachment.service";
 
@@ -60,5 +61,57 @@ test("Instagram media capabilities expire and reject tampering", () => {
     assert.equal(verifyInstagramMediaDelivery("b".repeat(64) + ".mp4", exp, sig, now), false);
     assert.equal(verifyInstagramMediaDelivery(file, exp, "0".repeat(64), now), false);
     assert.equal(verifyInstagramMediaDelivery(file, String(Number(exp) + 1), sig, now), false);
+  } finally { config.WEBHOOK_BASE_URL = old; }
+});
+
+test("Instagram preflight and signed media route return original bytes with correct GET/HEAD/Range semantics", async t => {
+  const config = require("../config/env").ENV;
+  const delivery = require("./instagramMediaDelivery.service");
+  const storage = require("./chatMediaStorage.service");
+  const old = config.WEBHOOK_BASE_URL;
+  const bytes = Buffer.from("000000186674797069736f6d0000000069736f6d6d703432", "hex");
+  const key = "hypnate-private-chat/" + "c".repeat(64) + ".mp4";
+  config.WEBHOOK_BASE_URL = "https://api.example.test";
+  const read = t.mock.method(storage, "readPrivateChatMedia", async () => { throw new Error("warm path should not read Cloudinary"); });
+  t.mock.method(axios as any, "get", async (url: string, options: any) => {
+    assert.equal(new URL(url).origin, "https://api.example.test");
+    assert.equal(options.maxRedirects, 0);
+    assert.equal(options.headers.Authorization, undefined);
+    return { status: 200, headers: { "content-type": "video/mp4" }, data: bytes };
+  });
+  try {
+    const url = new URL(await delivery.prepareInstagramMediaDelivery(key, bytes));
+    // Exercise the mounted Express route over actual HTTP, not just the handler.
+    const express = require("express");
+    const router = require("../routes/webhook/instagram").default;
+    const app = express();
+    app.use("/api/webhooks/instagram", router);
+    const server = app.listen(0, "127.0.0.1");
+    await new Promise<void>((resolve, reject) => {
+      server.once("listening", resolve);
+      server.once("error", reject);
+    });
+    try {
+      const local = new URL(url.pathname + url.search, "http://127.0.0.1:" + server.address().port);
+      for (const method of ["GET", "HEAD"]) {
+        const response = await fetch(local, { method });
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("content-type"), "video/mp4");
+        assert.equal(response.headers.get("content-length"), String(bytes.length));
+        assert.deepEqual(Buffer.from(await response.arrayBuffer()), method === "HEAD" ? Buffer.alloc(0) : bytes);
+      }
+      const partial = await fetch(local, { headers: { Range: "bytes=0-3" } });
+      assert.equal(partial.status, 206);
+      assert.deepEqual(Buffer.from(await partial.arrayBuffer()), bytes.subarray(0, 4));
+      assert.equal(partial.headers.get("content-range"), "bytes 0-3/" + bytes.length);
+      local.searchParams.set("sig", "0".repeat(64));
+      const tampered = await fetch(local);
+      assert.equal(tampered.status, 404);
+      await tampered.text();
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close((error: Error | undefined) => error ? reject(error) : resolve()));
+    }
+    assert.equal(read.mock.callCount(), 0);
   } finally { config.WEBHOOK_BASE_URL = old; }
 });

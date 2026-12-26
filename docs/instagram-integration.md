@@ -1,6 +1,6 @@
 # Instagram Login: backend foundation
 
-This adds a feature-gated Instagram professional-account connection and two-way text DMs. It is not a full Instagram V1 release. Image/video retrieval and sending, the frontend connection UI, automatic token renewal, customer profile enrichment, and live Meta acceptance testing remain follow-up work. Attachment-only incoming events are retained as a generic text placeholder. Existing WhatsApp/Telegram routes are unchanged, and the existing private attachment system is not altered.
+Instagram supports feature-gated professional-account connection, two-way text DMs, scoped customer names and single image/MP4 video attachments. Automatic token renewal and live provider acceptance testing are separate tasks; unsupported attachment types remain placeholders. Existing WhatsApp/Telegram routes are unchanged.
 
 ## Meta configuration (after review)
 
@@ -19,7 +19,15 @@ This adds a feature-gated Instagram professional-account connection and two-way 
 - POST /api/channels/instagram/validate: verify same account, refresh a still-valid long-lived token within its last seven days, and resubscribe. Reconnect via OAuth if expired. Automatic background renewal is not yet implemented.
 - POST /api/channels/instagram/disconnect: durably disable locally before remote unsubscribe. Failed removal retains a disconnect-pending reservation and can be retried. The same account can reconnect; switching/transferring accounts is intentionally not enabled.
 - GET and POST /api/webhooks/instagram: Meta verification and delivery. POST requires exact raw-body SHA-256 HMAC.
-- POST /api/conversations/:id/messages: existing seller-authorized route, text only for Instagram, enforcing the 24-hour customer-initiated window.
+- POST /api/conversations/:id/messages: existing seller-authorized route, text for Instagram, enforcing the 24-hour customer-initiated window.
+- POST /api/conversations/:id/messages/media: JPEG/PNG (5 MB) or MP4 (10 MB), same authorization and reply window. Send captions separately. The backend stores media privately then preflights a five-minute signed HTTPS capability through the configured WEBHOOK_BASE_URL before contacting Meta. The warm cache is bounded and optional; another instance can retrieve private bytes from Cloudinary.
+- GET/HEAD /api/webhooks/instagram/media/:file: requires the exact short-lived HMAC capability. Returns verified content type and length, with single-range support. Never share the signed URL or its query parameters; no browser credentials are required for Meta to fetch the capability.
+
+## Outgoing media troubleshooting
+
+- If the preflight fails, the Send API was not called. Confirm WEBHOOK_BASE_URL is the public HTTPS API origin and that Cloudflare/Render permits signed GET/HEAD requests to the Instagram media route (without a browser challenge, login, redirect or rewrite). Do not disable global security controls or make Cloudinary assets public.
+- Render logs `Instagram media fetch authorized` distinguish self-checks from external requests and show no URLs/tokens. `Instagram media URL preflight failed` gives a safe reason/HTTP status; `Instagram Send API media request failed` gives only numeric provider codes and outcome. `Outbound media delivery not confirmed` includes the processing stage. Send errors/timeouts are not automatically retried because delivery may be ambiguous.
+- Live tests: send a fresh small JPEG/PNG, then an MP4 from an eligible conversation; verify both the recipient's Instagram inbox and the private Hypnate copy. Collect only HTTP status, Meta code/subcode and safe log lines if a failure remains.
 
 ## Security and test notes
 
