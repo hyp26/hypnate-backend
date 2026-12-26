@@ -68,6 +68,9 @@ jobs:
         run: |
           node --test --test-concurrency=1 \
             dist/services/instagramIntegration.db.test.js \
+            dist/services/conversationAccess.service.db.test.js \
+            dist/services/conversationRealtimeOwnership.db.test.js \
+            dist/controllers/conversation.controller.db.test.js \
             dist/middleware/authMiddleware.test.js \
             dist/services/chatAttachment.test.js \
             dist/services/messaging/chatMedia.test.js \

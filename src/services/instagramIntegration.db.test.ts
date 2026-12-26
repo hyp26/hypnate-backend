@@ -247,4 +247,67 @@ dbTest("Provider failures never record successful outbound messages, and downgra
   } finally { await cleanup(s); }
 });
 
+dbTest("Instagram authorization fails closed for legacy rows and revoked shares; realtime is tenant-scoped", async t => {
+  const s = await seller(), recipient = await seller(), stranger = await seller(), c = credential();
+  t.mock.method(axios as any, "post", accepted);
+  try {
+    const legacy = await prisma.conversation.create({ data: { sellerId: stranger.id, platform: "INSTAGRAM",
+      customerName: "Unverified", externalUserId: "111", externalThreadId: c.accountId } });
+    assert.equal(await prisma.$transaction((tx: any) => access.resolveConversationAccess(tx, legacy.id, stranger.id)), null);
+    await lifecycle.connectInstagramAccount(s.id, c);
+    const incoming = await webhook.persistInstagramEvent(webhook.parseInstagramEvents(messageEvent(c.accountId))[0]);
+    const share = await prisma.conversationShare.create({ data: { conversationId: incoming.conversationId, ownerSellerId: s.id, sharedWithSellerId: recipient.id, isActive: true } });
+    assert.equal((await prisma.$transaction((tx: any) => access.resolveConversationAccess(tx, incoming.conversationId, recipient.id))).accessType, "SHARED");
+    const events: number[] = [];
+    const sockets = [s, recipient, stranger].map(x => ({ data: { sellerId: x.id }, emit: () => events.push(x.id) }));
+    const io = { in: () => ({ fetchSockets: async () => sockets, emit: () => {} }) };
+    const realtime = require("./conversationRealtime.service");
+    assert.equal(await realtime.emitAuthorizedConversationEvents(io, incoming.conversationId, [{ event: "new_message", payload: incoming }]), s.id);
+    assert.deepEqual(events, [s.id, recipient.id]);
+    await prisma.conversationShare.update({ where: { id: share.id }, data: { isActive: false } });
+    assert.equal(await prisma.$transaction((tx: any) => access.resolveConversationAccess(tx, incoming.conversationId, recipient.id)), null);
+    events.length = 0;
+    await realtime.emitAuthorizedConversationEvents(io, incoming.conversationId, [{ event: "new_message", payload: incoming }]);
+    assert.deepEqual(events, [s.id]);
+    await prisma.conversationShare.delete({ where: { id: share.id } });
+  } finally {
+    await prisma.conversationShare.deleteMany({ where: { ownerSellerId: s.id } });
+    await cleanup(s, recipient, stranger);
+  }
+});
+
+dbTest("Instagram disconnect waits for in-flight registration and finishes disabled", async t => {
+  const s = await seller(), c = credential();
+  let entered!: () => void, release!: () => void;
+  const subscribing = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  t.mock.method(axios as any, "post", async () => { entered(); await gate; return accepted(); });
+  t.mock.method(axios as any, "delete", accepted);
+  try {
+    const connect = lifecycle.connectInstagramAccount(s.id, c);
+    await Promise.race([subscribing, connect.then(() => { throw new Error("registration did not wait"); })]);
+    const disconnect = lifecycle.disconnectInstagram(s.id);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    release();
+    await connect;
+    assert.equal(await disconnect, true);
+    assert.equal((await lifecycle.instagramStatus(s.id)).webhookState, "DISCONNECTED");
+  } finally { release(); await cleanup(s); }
+});
+
+dbTest("Instagram revalidation refreshes a near-expiry token and preserves account identity", async t => {
+  const s = await seller(), c = { ...credential(), expiresAt: new Date(Date.now() + 2 * 86400000) };
+  t.mock.method(axios as any, "post", accepted);
+  t.mock.method(axios as any, "get", async (url: string) => url.endsWith("/refresh_access_token")
+    ? { data: { access_token: "refreshed-token", expires_in: 5184000 } }
+    : { data: { user_id: c.accountId, username: "ig_test" } });
+  try {
+    await lifecycle.connectInstagramAccount(s.id, c);
+    await lifecycle.validateInstagram(s.id);
+    const owner = await prisma.instagramAccountOwnership.findUnique({ where: { accountId: c.accountId }, include: { connection: true } });
+    assert.equal(cryptoService.decrypt(owner.connection.accessToken), "refreshed-token");
+    assert.ok(owner.tokenExpiresAt > c.expiresAt);
+  } finally { await cleanup(s); }
+});
+
 after(async () => { if (prisma) await prisma.$disconnect(); });

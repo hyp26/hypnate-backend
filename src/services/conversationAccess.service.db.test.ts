@@ -29,7 +29,7 @@ describe(
 
     const createConversation = async (
       sellerId: number,
-      platform = "INSTAGRAM",
+      platform = "TELEGRAM",
       phoneNumberId?: string
     ) => {
       const conversation = await prisma.conversation.create({
@@ -257,3 +257,4 @@ describe(
     });
   }
 );
+

@@ -529,13 +529,13 @@ describe(
       assert.equal(result, null);
     });
 
-    it("authorizes non-WhatsApp conversations from the conversation row (no transfer mechanism)", async () => {
+    it("authorizes Telegram conversations from the conversation row (no transfer mechanism)", async () => {
       const seller = await createSeller("h");
 
       const conversation = await prisma.conversation.create({
         data: {
           sellerId: seller.id,
-          platform: "INSTAGRAM",
+          platform: "TELEGRAM",
           customerName: `h1-ig-${stamp}`,
           externalUserId: `ext-ig-${stamp}`,
         },
@@ -563,7 +563,7 @@ describe(
       const conversation = await prisma.conversation.create({
         data: {
           sellerId: owner.id,
-          platform: "INSTAGRAM",
+          platform: "TELEGRAM",
           customerName: `share-active-${stamp}`,
           externalUserId: `share-active-ext-${stamp}`,
         },
@@ -615,7 +615,7 @@ describe(
       const conversation = await prisma.conversation.create({
         data: {
           sellerId: owner.id,
-          platform: "INSTAGRAM",
+          platform: "TELEGRAM",
           customerName: `share-revoked-${stamp}`,
           externalUserId: `share-revoked-ext-${stamp}`,
         },
@@ -663,3 +663,4 @@ describe(
     });
   }
 );
+
