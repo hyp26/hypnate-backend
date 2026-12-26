@@ -1,3 +1,4 @@
+import { facebookId, lockFacebookAccount, resolveFacebookOwner } from "./facebookOwnership.service";
 
 import { Prisma } from "@prisma/client";
 import {
@@ -74,6 +75,10 @@ export const resolveConversationAccess = async (
     if (!instagramId(initial.externalThreadId)) return null;
     await lockInstagramAccount(tx, initial.externalThreadId);
   }
+  if (initial.platform === "FACEBOOK") {
+    if (!facebookId(initial.externalThreadId)) return null;
+    await lockFacebookAccount(tx, initial.externalThreadId);
+  }
 
   // Serializes authorization with share creation and revocation.
   const locked = await acquireConversationRowLock(tx, conversationId);
@@ -125,6 +130,13 @@ export const resolveConversationAccess = async (
     // but an unverified/ambiguous legacy row cannot authorize anything.
     if (!instagramId(current.externalThreadId)) return null;
     const owner = await resolveInstagramOwner(tx, current.externalThreadId, false);
+    if (!owner || owner.connection.sellerId !== current.sellerId) return null;
+  }
+  if (current.platform === "FACEBOOK") {
+    // Inactive reservations retain their historical conversation access,
+    // but an unverified/ambiguous legacy row cannot authorize anything.
+    if (!facebookId(current.externalThreadId)) return null;
+    const owner = await resolveFacebookOwner(tx, current.externalThreadId, false);
     if (!owner || owner.connection.sellerId !== current.sellerId) return null;
   }
 

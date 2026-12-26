@@ -17,7 +17,15 @@ import { requirePlanFeature } from "../middleware/plan.middleware";
 
 import { startInstagramOAuth, instagramCallback, getInstagramStatus, validateInstagramConnection, disconnectInstagramConnection } from "../controllers/instagram.controller";
 
+import { startFacebookOAuth, facebookCallback, getFacebookStatus, validateFacebookConnection, disconnectFacebookConnection } from "../controllers/facebook.controller";
+
 const router = Router();
+
+router.post("/facebook/connect", verifyToken, requirePlanFeature("facebookMessaging"), startFacebookOAuth);
+router.get("/facebook/callback", verifyToken, requirePlanFeature("facebookMessaging"), facebookCallback);
+router.get("/facebook/status", verifyToken, requirePlanFeature("commerceWorkspace"), getFacebookStatus);
+router.post("/facebook/validate", verifyToken, requirePlanFeature("facebookMessaging"), validateFacebookConnection);
+router.post("/facebook/disconnect", verifyToken, disconnectFacebookConnection);
 
 router.post("/instagram/connect", verifyToken, requirePlanFeature("instagramMessaging"), startInstagramOAuth);
 router.get("/instagram/callback", verifyToken, requirePlanFeature("instagramMessaging"), instagramCallback);

@@ -1,3 +1,4 @@
+import { facebookId, lockFacebookAccount, resolveFacebookOwner } from "./facebookOwnership.service";
 import { instagramId, lockInstagramAccount, resolveInstagramOwner } from "./instagramOwnership.service";
 import prisma from "../prisma/client";
 import { logger } from "../utils/logger";
@@ -314,6 +315,15 @@ export const emitAuthorizedConversationEvents = async (
         const current = await tx.conversation.findUnique({ where: { id: conversationId } });
         const owner = await resolveInstagramOwner(tx, accountId, false);
         if (!current || current.platform !== "INSTAGRAM" || current.externalThreadId !== accountId ||
+            !owner || current.sellerId !== owner.connection.sellerId) return null;
+        authorizedSellerId = owner.connection.sellerId;
+      } else if (conversation.platform === "FACEBOOK") {
+        const accountId = conversation.externalThreadId;
+        if (!facebookId(accountId)) return null;
+        await lockFacebookAccount(tx, accountId);
+        const current = await tx.conversation.findUnique({ where: { id: conversationId } });
+        const owner = await resolveFacebookOwner(tx, accountId, false);
+        if (!current || current.platform !== "FACEBOOK" || current.externalThreadId !== accountId ||
             !owner || current.sellerId !== owner.connection.sellerId) return null;
         authorizedSellerId = owner.connection.sellerId;
       } else {

@@ -272,6 +272,7 @@ model ChannelConnection {
   updatedAt DateTime @updatedAt
 
   instagramOwnership InstagramAccountOwnership?
+  facebookOwnership FacebookAccountOwnership?
   phoneOwnerships WhatsAppPhoneOwnership[]
 
   @@unique([sellerId, platform])
@@ -299,6 +300,30 @@ model InstagramOAuthState {
   sellerId  Int
   userId    Int
   returnTo  String
+  expiresAt DateTime
+
+  @@index([sellerId, expiresAt])
+}
+
+// A Page can be reserved by only one seller, including while disconnected.
+model FacebookAccountOwnership {
+  accountId      String @id
+  connectionId   Int @unique
+  connection     ChannelConnection @relation(fields: [connectionId], references: [id], onDelete: Restrict)
+  pageName       String
+  tokenExpiresAt DateTime?
+  generation     String
+  webhookState   String @default("PENDING")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+model FacebookOAuthState {
+  id        String @id
+  sellerId  Int
+  userId    Int
+  returnTo  String
+  pageId    String?
   expiresAt DateTime
 
   @@index([sellerId, expiresAt])

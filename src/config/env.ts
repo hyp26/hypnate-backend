@@ -131,6 +131,14 @@ const envSchema = z.object({
   // unrelated integrations or the whole service at startup.
   INSTAGRAM_MEDIA_BASE_URL: optionalString,
 
+  // Messenger is optional until its own Page webhook and OAuth are configured.
+  FACEBOOK_APP_ID: optionalString,
+  FACEBOOK_APP_SECRET: optionalString,
+  FACEBOOK_REDIRECT_URI: optionalUrl,
+  FACEBOOK_WEBHOOK_VERIFY_TOKEN: optionalString,
+  FACEBOOK_GRAPH_VERSION: z.string().trim().default("v25.0"),
+  FACEBOOK_LOGIN_CONFIG_ID: optionalString,
+
   WHATSAPP_VERIFY_TOKEN: z
     .string()
     .trim()
