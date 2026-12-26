@@ -127,6 +127,9 @@ const envSchema = z.object({
   INSTAGRAM_WEBHOOK_VERIFY_TOKEN: optionalString,
   INSTAGRAM_WEBHOOK_APP_SECRET: optionalString,
   INSTAGRAM_GRAPH_VERSION: z.string().trim().default("v25.0"),
+  // Validated at media-send time so a bad optional value cannot disable
+  // unrelated integrations or the whole service at startup.
+  INSTAGRAM_MEDIA_BASE_URL: optionalString,
 
   WHATSAPP_VERIFY_TOKEN: z
     .string()

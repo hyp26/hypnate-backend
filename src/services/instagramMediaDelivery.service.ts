@@ -53,17 +53,39 @@ export class InstagramMediaPreparationError extends Error {
   }
 }
 
-// Meta's Send API needs a fetchable URL. Only Meta receives this short-lived,
-// object-specific bearer capability; the underlying Cloudinary asset stays private.
-export function instagramMediaDeliveryUrl(storageKey: string, now = Date.now()): string {
+type DeliveryOriginSource = "override" | "render" | "webhook";
+function instagramMediaOrigin(): { origin: string; source: DeliveryOriginSource } {
+  // Render injects its public HTTPS service URL at runtime. Prefer that
+  // origin for provider downloads to avoid custom-domain proxy challenges.
+  // An explicit override supports other hosts and Render services with the
+  // default subdomain disabled. Do not alter webhook/OAuth or other channels.
+  const configured = ENV.INSTAGRAM_MEDIA_BASE_URL?.trim();
+  const render = process.env.RENDER === "true" ? process.env.RENDER_EXTERNAL_URL?.trim() : undefined;
+  const source: DeliveryOriginSource = configured ? "override" : render ? "render" : "webhook";
+  const url = new URL(configured || render || ENV.WEBHOOK_BASE_URL);
+  if (url.protocol !== "https:" || url.username || url.password || url.port ||
+      url.search || url.hash || (source !== "webhook" && url.pathname !== "/") ||
+      (source === "render" && !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.onrender\.com$/.test(url.hostname))) {
+    throw new Error("Instagram media delivery requires a valid HTTPS origin");
+  }
+  return { origin: url.origin, source };
+}
+
+// Put the complete signed capability in the path, ending in a real media
+// extension. Provider URL normalization must not drop required query keys.
+// The original query-string route remains valid for in-flight old links.
+function buildInstagramMediaDelivery(storageKey: string, now = Date.now()) {
   const file = storageKey.slice("hypnate-private-chat/".length);
   if (storageKey !== "hypnate-private-chat/" + file || !filePattern.test(file)) throw new Error("Invalid media key");
-  const url = new URL("/api/webhooks/instagram/media/" + file, ENV.WEBHOOK_BASE_URL);
-  if (url.protocol !== "https:" || url.username || url.password) throw new Error("Instagram media delivery requires HTTPS");
+  const { origin, source } = instagramMediaOrigin();
   const expires = String(Math.floor(now / 1000) + TTL_SECONDS);
-  url.search = new URLSearchParams({ expires, sig: signature(file, expires) }).toString();
-  return url.toString();
+  const url = new URL("/api/webhooks/instagram/media/" + expires + "/" + signature(file, expires) + "/" + file, origin);
+  return { url: url.toString(), file, expiresAt: Number(expires) * 1000, source };
 }
+export function instagramMediaDeliveryUrl(storageKey: string, now = Date.now()): string {
+  return buildInstagramMediaDelivery(storageKey, now).url;
+}
+const mediaTrace = (file: string) => crypto.createHash("sha256").update(file).digest("hex").slice(0, 16);
 
 export function verifyInstagramMediaDelivery(file: unknown, expires: unknown, sig: unknown, now = Date.now()): boolean {
   if (typeof file !== "string" || !filePattern.test(file) || typeof expires !== "string" ||
@@ -78,12 +100,12 @@ export function verifyInstagramMediaDelivery(file: unknown, expires: unknown, si
 // Do this before the recipient Send API call and before taking its DB locks.
 // Validate actual bytes, not just a 200 (e.g. a proxy challenge can return HTML).
 export async function prepareInstagramMediaDelivery(storageKey: string, bytes: Buffer): Promise<string> {
-  let url: string;
-  try { url = instagramMediaDeliveryUrl(storageKey); }
+  let delivery: ReturnType<typeof buildInstagramMediaDelivery>;
+  try { delivery = buildInstagramMediaDelivery(storageKey); }
   catch { throw new InstagramMediaPreparationError("configuration"); }
-  const file = storageKey.slice("hypnate-private-chat/".length);
-  const expiresAt = Number(new URL(url).searchParams.get("expires")) * 1000;
+  const { url, file, expiresAt, source } = delivery;
   rememberWarm(file, bytes, expiresAt);
+  logger.info("Instagram media preflight started", { originSource: source, trace: mediaTrace(file) });
   try {
     const response = await axios.get<ArrayBuffer>(url, {
       timeout: 12000, maxRedirects: 0, responseType: "arraybuffer",
@@ -103,17 +125,38 @@ export async function prepareInstagramMediaDelivery(storageKey: string, bytes: B
   }
 }
 
+let lastRejectedFetchLog = 0;
+function logRejectedFetch(file: string, source: string, method: string, isPath: boolean) {
+  const now = Date.now();
+  if (now - lastRejectedFetchLog < 10000) return;
+  lastRejectedFetchLog = now;
+  logger.warn("Instagram media capability rejected", { source, method, trace: mediaTrace(file),
+    capability: isPath ? "path" : "query" });
+}
+
 export const deliverInstagramMedia = async (req: Request, res: Response) => {
   const file = req.params.file;
   res.set({ "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer" });
-  if (typeof file !== "string" || !verifyInstagramMediaDelivery(file, req.query.expires, req.query.sig)) return res.sendStatus(404);
+  const isPath = req.params.expires !== undefined || req.params.sig !== undefined;
+  const expires = isPath ? req.params.expires : req.query.expires;
+  const sig = isPath ? req.params.sig : req.query.sig;
+  const source = req.get("x-hypnate-media-preflight") === "1" ? "self_check" : "external";
+  if (typeof file !== "string" || !verifyInstagramMediaDelivery(file, expires, sig)) {
+    // A rate-limited diagnostic distinguishes requests that reached Express
+    // but failed signature checks. Never log URL, parameters, IP or key.
+    if (typeof file === "string" && filePattern.test(file)) logRejectedFetch(file, source, req.method, isPath);
+    return res.sendStatus(404);
+  }
   try {
     const bytes = await deliveryBytes(file);
-    res.set({ "Content-Type": mime(file), "Content-Disposition": "inline", "Accept-Ranges": "bytes" });
+    res.set({ "Content-Type": mime(file), "Content-Disposition": "inline", "Accept-Ranges": "bytes",
+      // Helmet is same-origin by default; this narrowly scoped, signed media
+      // response is explicitly intended for cross-origin provider retrieval.
+      "Cross-Origin-Resource-Policy": "cross-origin" });
     // Do not pass the capability or the private key to the logger.
     logger.info("Instagram media fetch authorized", { method: req.method, byteSize: bytes.length, mimeType: mime(file),
-      source: req.get("x-hypnate-media-preflight") === "1" ? "self_check" : "external" });
+      source, trace: mediaTrace(file), capability: isPath ? "path" : "query" });
     // A single byte range supports video fetches without permitting multipart amplification.
     const range = req.get("range");
     if (range) {
@@ -130,7 +173,7 @@ export const deliverInstagramMedia = async (req: Request, res: Response) => {
     res.set("Content-Length", String(bytes.length));
     return req.method === "HEAD" ? res.end() : res.end(bytes);
   } catch {
-    logger.warn("Instagram media fetch storage unavailable");
+    logger.warn("Instagram media fetch storage unavailable", { source, trace: mediaTrace(file) });
     return res.sendStatus(503);
   }
 };

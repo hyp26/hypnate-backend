@@ -34,6 +34,8 @@ import { logger } from "../utils/logger";
  *      - /api/webhooks/whatsapp (inbound WhatsApp webhooks)
  *      - /api/billing/webhook (payment-provider webhook — EXACT path
  *        only; other /api/billing routes stay gated)
+ *      - /api/webhooks/instagram (exact webhook) and strictly shaped
+ *        GET/HEAD media-capability routes (HMAC verified in handler)
  *    OPTIONS preflight requests always pass through unchanged so CORS
  *    behavior is preserved. Non-API paths (static assets) are not
  *    gated.
@@ -196,7 +198,14 @@ export const createMaintenanceMiddleware = (
      * always reach the panel and inbound webhooks keep flowing — both
      * while maintenance is ON and while the flag store is unreadable.
      */
-    if (isMaintenanceExempt(path)) {
+    // A provider fetch may happen while the outbound transaction holds a
+    // database connection. These exact read-only capability routes must not
+    // depend on a second flag-store query. The media handler still validates
+    // the expiring object-specific HMAC before accessing storage. All sends,
+    // other Instagram endpoints, and non-read methods remain gated.
+    const signedInstagramMediaRead = (req.method === "GET" || req.method === "HEAD") &&
+      /^\/api\/webhooks\/instagram\/media\/(?:\d{10}\/[a-f0-9]{64}\/)?[a-f0-9]{64}\.(?:jpg|png|mp4)$/.test(path);
+    if (isMaintenanceExempt(path) || signedInstagramMediaRead) {
       return next();
     }
 

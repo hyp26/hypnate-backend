@@ -4,6 +4,7 @@ import { verifyInstagramWebhook, receiveInstagramWebhook } from "../../controlle
 import { deliverInstagramMedia } from "../../services/instagramMediaDelivery.service";
 
 const router = Router();
+router.get("/media/:expires/:sig/:file", deliverInstagramMedia);
 router.get("/media/:file", deliverInstagramMedia);
 router.get("/", verifyInstagramWebhook);
 router.post("/", receiveInstagramWebhook);
