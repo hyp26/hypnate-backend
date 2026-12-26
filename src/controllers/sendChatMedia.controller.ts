@@ -11,8 +11,8 @@ import { storePrivateChatMedia } from "../services/chatMediaStorage.service";
 import { decrypt } from "../services/crypto.service";
 import { sendChatMedia } from "../services/messaging/chatMedia.service";
 import { authorizeInstagramReply, InstagramSendError } from "../services/instagramMessaging.service";
-import { sendInstagramMedia } from "../services/instagramApi.service";
-import { instagramMediaDeliveryUrl } from "../services/instagramMediaDelivery.service";
+import { sendInstagramMedia, InstagramMediaApiError } from "../services/instagramApi.service";
+import { prepareInstagramMediaDelivery, InstagramMediaPreparationError } from "../services/instagramMediaDelivery.service";
 import { emitAuthorizedConversationEvents } from "../services/conversationRealtime.service";
 import { logger } from "../utils/logger";
 
@@ -20,6 +20,7 @@ const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const unavailable = { message: "Conversation or active channel not found" };
 
 export const sendConversationMedia = async (req: Request, res: Response) => {
+  let stage = "authorization";
   try {
     const sellerId = await getSellerId(req);
     if (!sellerId) return res.status(401).json({ message: "Unauthorized" });
@@ -66,6 +67,13 @@ export const sendConversationMedia = async (req: Request, res: Response) => {
       return res.status(503).json({ message: "Could not store the attachment; no message was sent" });
     }
 
+    // Verify Meta can fetch the actual staged object from the public API
+    // before beginning a non-idempotent delivery. No message is sent on failure.
+    stage = "media_preparation";
+    const instagramUrl = first.conversation.platform === "INSTAGRAM"
+      ? await prepareInstagramMediaDelivery(storageKey, file.buffer) : null;
+
+    stage = "delivery_authorization";
     const message = await prisma.$transaction(async tx => {
       await tx.$executeRaw`SET LOCAL lock_timeout = '5s'`;
       // Telegram lifecycle uses the same seller lock. Acquire it BEFORE
@@ -102,10 +110,12 @@ export const sendConversationMedia = async (req: Request, res: Response) => {
       // under the channel/conversation locks, so revocation or transfer
       // cannot silently rebind media to a different seller/bot.
       const token = decrypt(connection.accessToken);
+      stage = "provider_send";
       const externalMessageId = conversation.platform === "INSTAGRAM"
-        ? await sendInstagramMedia(thread, conversation.externalUserId, token, kind, instagramMediaDeliveryUrl(storageKey))
+        ? await sendInstagramMedia(thread, conversation.externalUserId, token, kind, instagramUrl!)
         : await sendChatMedia(conversation.platform, token, thread,
           conversation.externalUserId, { kind, mimeType: verified.mimeType, fileName: name, bytes: file.buffer, caption });
+      stage = "message_persistence";
       const text = caption || (kind === "image" ? "[Image message]" : "[Video message]");
       const created = await tx.message.create({
         data: {
@@ -135,10 +145,27 @@ export const sendConversationMedia = async (req: Request, res: Response) => {
     return res.json(message);
   } catch (error) {
     if (error instanceof InstagramSendError) return res.status(error.status).json({ message: error.message });
+    if (error instanceof InstagramMediaPreparationError) {
+      logger.warn("Instagram media URL preflight failed", { issue: error.issue, httpStatus: error.httpStatus });
+      const reason = error.issue === "configuration" ? "HTTPS media URL is not configured" :
+        error.issue === "invalid_response" ? "media URL did not return the expected file" :
+        "media URL could not be reached" + (error.httpStatus ? " (HTTP " + error.httpStatus + ")" : "");
+      return res.status(503).json({ message: "Instagram: " + reason + ". No message was sent." });
+    }
+    if (error instanceof InstagramMediaApiError) {
+      logger.warn("Instagram Send API media request failed", { outcome: error.outcome, httpStatus: error.httpStatus,
+        providerCode: error.providerCode, providerSubcode: error.providerSubcode });
+      if (error.outcome === "rejected") {
+        const detail = error.providerCode === undefined ? "" : " (code " + error.providerCode +
+          (error.providerSubcode === undefined ? "" : ", subcode " + error.providerSubcode) + ")";
+        return res.status(502).json({ message: "Instagram rejected the attachment" + detail + ". No delivery was confirmed." });
+      }
+      if (error.outcome === "timeout") return res.status(502).json({ message: "Instagram media request timed out. Check the conversation before retrying." });
+    }
     // Provider requests can contain bot tokens, credentials and bytes.
     // A lost response or database commit failure is ambiguous: do not
     // claim no delivery or automatically retry.
-    logger.warn("Outbound media delivery not confirmed");
+    logger.warn("Outbound media delivery not confirmed", { stage });
     return res.status(502).json({ message: "Media delivery could not be confirmed. Check the conversation before retrying." });
   }
 };

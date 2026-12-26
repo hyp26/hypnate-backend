@@ -394,9 +394,21 @@ dbTest("Instagram media controller sends private image/video capabilities and re
   config.WEBHOOK_BASE_URL = "https://api.example.test";
   const controller = require("../controllers/sendChatMedia.controller");
   const uploaded = t.mock.method(storage, "storePrivateChatMedia", async () => {});
-  t.mock.method(axios as any, "get", async () => ({ data: { name: "Customer" } }));
+  let preflightFails = false;
+  let preflightCount = 0;
+  t.mock.method(axios as any, "get", async (url: string, options: any) => {
+    if (!url.startsWith("https://api.example.test/")) return { data: { name: "Customer" } };
+    preflightCount++;
+    assert.equal(options.maxRedirects, 0);
+    const link = new URL(url);
+    assert.equal(delivery.verifyInstagramMediaDelivery(link.pathname.split("/").pop(), link.searchParams.get("expires"), link.searchParams.get("sig")), true);
+    if (preflightFails) return { status: 200, headers: { "content-type": "text/html" }, data: Buffer.from("proxy challenge") };
+    const video = link.pathname.endsWith(".mp4");
+    return { status: 200, headers: { "content-type": video ? "video/mp4" : "image/jpeg" }, data: video ? Buffer.from("000000186674797069736f6d0000000069736f6d6d703432", "hex") : Buffer.from([255,216,255,1]) };
+  });
+  let providerRejects = false;
   let deliveryCalls = 0;
-  const post = t.mock.method(axios as any, "post", async (url: string, body: any) => {
+  const post = t.mock.method(axios as any, "post", async (url: string, body: any, options: any) => {
     if (url.endsWith("/subscribed_apps")) return accepted();
     assert.ok(url.endsWith("/" + c.accountId + "/messages"));
     assert.equal(body.recipient.id, customer);
@@ -405,7 +417,9 @@ dbTest("Instagram media controller sends private image/video capabilities and re
     const link = new URL(media.payload.url);
     assert.equal(link.origin, "https://api.example.test");
     assert.equal(delivery.verifyInstagramMediaDelivery(link.pathname.split("/").pop(), link.searchParams.get("expires"), link.searchParams.get("sig")), true);
+    assert.equal(options.timeout, 30000);
     deliveryCalls++;
+    if (providerRejects) throw { isAxiosError: true, response: { status: 400, data: { error: { code: 100, error_subcode: 12345, message: "private-provider-url-and-token" } } } };
     return { data: { recipient_id: customer, message_id: "media-" + deliveryCalls } };
   });
   try {
@@ -423,6 +437,19 @@ dbTest("Instagram media controller sends private image/video capabilities and re
     };
     assert.equal((await send(stranger.id)).statusCode, 404);
     assert.equal((await send(s.id, "image/jpeg", "caption")).statusCode, 400);
+    preflightFails = true;
+    const blocked = await send(s.id);
+    assert.equal(blocked.statusCode, 503);
+    assert.match(blocked.body.message, /No message was sent/);
+    assert.equal(deliveryCalls, 0);
+    preflightFails = false;
+    providerRejects = true;
+    const rejected = await send(s.id);
+    assert.equal(rejected.statusCode, 502);
+    assert.match(rejected.body.message, /code 100, subcode 12345/);
+    assert.ok(!rejected.body.message.includes("private-provider-url-and-token"));
+    assert.equal(await prisma.message.count({ where: { conversationId: incoming.conversationId, direction: "OUTBOUND" } }), 0);
+    providerRejects = false;
     for (const mimeType of ["image/jpeg", "video/mp4"]) {
       const res = await send(s.id, mimeType);
       assert.equal(res.statusCode, 200);
@@ -435,8 +462,9 @@ dbTest("Instagram media controller sends private image/video capabilities and re
     }
     await prisma.message.update({ where: { id: incoming.id }, data: { createdAt: new Date(Date.now() - 25 * 3600000) } });
     assert.equal((await send(s.id)).statusCode, 409);
-    assert.equal(uploaded.mock.callCount(), 2);
-    assert.equal(post.mock.callCount(), 3);
+    assert.equal(uploaded.mock.callCount(), 4);
+    assert.equal(preflightCount, 4);
+    assert.equal(post.mock.callCount(), 4);
   } finally { config.WEBHOOK_BASE_URL = originalBase; await cleanup(s, stranger); }
 });
 
