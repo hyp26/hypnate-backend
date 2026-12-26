@@ -144,8 +144,14 @@ export async function sendInstagramMedia(accountId: string, recipient: string, t
   if (!instagramId(accountId) || !instagramId(recipient)) throw new InstagramMediaApiError("unconfirmed");
   let data: any;
   try {
+    const attachment = { type: kind, payload: { url } };
+    // The current Instagram Login Send API accepts image collections of
+    // 1–10 entries under message.attachments. Use a one-item collection
+    // even for a single image. Video uses the separate singular shape.
+    // Do not send both shapes or retry with another shape after an error.
+    const message = kind === "image" ? { attachments: [attachment] } : { attachment };
     const response = await axios.post(`${graph()}/${accountId}/messages`, {
-      recipient: { id: recipient }, message: { attachment: { type: kind, payload: { url } } },
+      recipient: { id: recipient }, message,
     }, { ...options(token), timeout: INSTAGRAM_MEDIA_SEND_TIMEOUT_MS });
     data = response.data;
   } catch (error) {
