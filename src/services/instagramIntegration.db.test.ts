@@ -1,0 +1,313 @@
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import crypto from "crypto";
+import axios from "axios";
+
+const database = process.env.TEST_DATABASE_URL;
+if (database) process.env.DATABASE_URL = database;
+const prisma = database ? require("../prisma/client").default : null;
+const lifecycle = database ? require("./instagramLifecycle.service") : null;
+const webhook = database ? require("../controllers/webhook/instagram/incoming.controller") : null;
+const oauth = database ? require("../controllers/instagram.controller") : null;
+const api = database ? require("./instagramApi.service") : null;
+const messaging = database ? require("./instagramMessaging.service") : null;
+const access = database ? require("./conversationAccess.service") : null;
+const cryptoService = database ? require("./crypto.service") : null;
+
+const dbTest = (name: string, fn: (t: import("node:test").TestContext) => Promise<void>) =>
+  test(name, { skip: !database ? "TEST_DATABASE_URL not set" : false }, fn);
+let sequence = 0;
+const uniqueId = () => String(Date.now()) + String(++sequence).padStart(4, "0");
+const credential = (accountId = uniqueId(), token = "example-token") =>
+  ({ accountId, username: "ig_test", token, expiresAt: new Date(Date.now() + 60 * 86400000) });
+
+async function seller() {
+  return prisma.seller.create({ data: {
+    businessName: "ig-test-" + uniqueId(), trialPlan: "pro", trialEndsAt: new Date(Date.now() + 86400000),
+  } });
+}
+async function cleanup(...sellers: any[]) {
+  for (const s of sellers) {
+    await prisma.instagramOAuthState.deleteMany({ where: { sellerId: s.id } });
+    await prisma.conversation.deleteMany({ where: { sellerId: s.id } });
+    await prisma.instagramAccountOwnership.deleteMany({ where: { connection: { sellerId: s.id } } });
+    await prisma.channelConnection.deleteMany({ where: { sellerId: s.id } });
+    await prisma.seller.deleteMany({ where: { id: s.id } });
+  }
+}
+const messageEvent = (accountId: string, customerId = "12345678901234567890", mid = "mid-" + uniqueId(), timestamp = Date.now(), text = "Hello") =>
+  ({ object: "instagram", entry: [{ id: accountId, messaging: [{
+    sender: { id: customerId }, recipient: { id: accountId }, timestamp, message: { mid, text },
+  }] }] });
+const response = () => {
+  const res: any = { statusCode: 200, cookies: {}, body: null };
+  res.status = (code: number) => { res.statusCode = code; return res; };
+  res.sendStatus = (code: number) => res.status(code);
+  res.json = (body: any) => { res.body = body; return res; };
+  res.cookie = (key: string, value: string) => { res.cookies[key] = value; return res; };
+  res.clearCookie = () => res;
+  res.set = () => res;
+  res.redirect = (url: string) => { res.location = url; return res; };
+  return res;
+};
+const accepted = async () => ({ data: { success: true } });
+
+dbTest("Instagram webhook HMAC verifies exact raw bytes and rejects missing or malformed signatures", async () => {
+  const raw = Buffer.from('{"object":"instagram"}');
+  const signature = "sha256=" + crypto.createHmac("sha256", "test-secret").update(raw).digest("hex");
+  assert.equal(webhook.verifyInstagramSignature(raw, signature, "test-secret"), true);
+  assert.equal(webhook.verifyInstagramSignature(Buffer.from(raw.toString() + " "), signature, "test-secret"), false);
+  assert.equal(webhook.verifyInstagramSignature(raw, signature, undefined), false);
+  assert.equal(webhook.verifyInstagramSignature(raw, "sha256=xx", "test-secret"), false);
+  const res = response();
+  await webhook.receiveInstagramWebhook({ body: messageEvent(uniqueId()), get: () => signature }, res);
+  assert.equal(res.statusCode, 403);
+});
+
+dbTest("Instagram parsing uses exact account/recipient IDs and preserves large string IDs", async () => {
+  const accountId = uniqueId(), event = messageEvent(accountId);
+  const parsed = webhook.parseInstagramEvents(event);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].customerId, "12345678901234567890");
+  event.entry[0].messaging[0].recipient.id = uniqueId();
+  assert.equal(webhook.parseInstagramEvents(event).length, 0);
+  assert.equal(webhook.parseInstagramEvents({ ...event, object: "page" }).length, 0);
+  assert.equal(webhook.parseInstagramEvents(messageEvent(accountId, "12345", "old", Date.now() + 120000)).length, 0);
+});
+
+dbTest("OAuth state is session-bound, single-use and never stores the raw state", async t => {
+  const s = await seller();
+  try {
+    const req = { user: { id: 451, sellerId: s.id }, body: { returnTo: "https://evil.test" } };
+    const start = response();
+    await oauth.startInstagramOAuth(req, start);
+    assert.equal(start.statusCode, 200);
+    const state = start.cookies.instagram_oauth_state;
+    const authorization = new URL(start.body.authorizationUrl);
+    assert.equal(authorization.hostname, "www.instagram.com");
+    assert.equal(authorization.searchParams.get("state"), state);
+    const rows = await prisma.instagramOAuthState.findMany({ where: { sellerId: s.id } });
+    assert.equal(rows.length, 1);
+    assert.notEqual(rows[0].id, state);
+    assert.equal(rows[0].returnTo, "settings");
+    const bad = response();
+    await oauth.instagramCallback({ user: { ...req.user, id: 452 }, query: { state, error: "denied" }, cookies: { instagram_oauth_state: state } }, bad);
+    assert.match(bad.location, /invalid_state/);
+    assert.equal(await prisma.instagramOAuthState.count({ where: { sellerId: s.id } }), 1);
+    const callback = { user: req.user, query: { state, error: "denied" }, cookies: { instagram_oauth_state: state } };
+    const first = response(), second = response();
+    await Promise.all([oauth.instagramCallback(callback, first), oauth.instagramCallback(callback, second)]);
+    assert.equal([first.location, second.location].filter(x => x.includes("authorization_denied")).length, 1);
+    assert.equal([first.location, second.location].filter(x => x.includes("invalid_state")).length, 1);
+  } finally { await cleanup(s); }
+});
+
+dbTest("OAuth exchanges server-side and takes canonical user_id, not app-scoped id", async t => {
+  const accountId = "17841400000000000";
+  const post = t.mock.method(axios as any, "post", async (url: string, body: string) => {
+    assert.equal(url, "https://api.instagram.com/oauth/access_token");
+    assert.equal(new URLSearchParams(body).get("grant_type"), "authorization_code");
+    return { data: { access_token: "short-token", user_id: 1 } };
+  });
+  const get = t.mock.method(axios as any, "get", async (url: string) => url.endsWith("/access_token")
+    ? { data: { access_token: "long-token", expires_in: 5184000 } }
+    : { data: { id: "77777", user_id: accountId, username: "hypnate_test" } });
+  const result = await api.exchangeInstagramCode("test-code");
+  assert.equal(result.accountId, accountId);
+  assert.equal(result.token, "long-token");
+  assert.equal(post.mock.callCount(), 1);
+  assert.equal(get.mock.callCount(), 2);
+});
+
+dbTest("Instagram first connection reserves one account and encrypts credentials without touching WhatsApp", async t => {
+  const s = await seller();
+  const c = credential();
+  t.mock.method(axios as any, "post", accepted);
+  try {
+    const wa = await prisma.channelConnection.create({ data: { sellerId: s.id, platform: "WHATSAPP", isActive: true } });
+    await lifecycle.connectInstagramAccount(s.id, c);
+    const status = await lifecycle.instagramStatus(s.id);
+    assert.equal(status.connected, true);
+    assert.equal(status.username, "ig_test");
+    assert.equal(Object.prototype.hasOwnProperty.call(status, "accessToken"), false);
+    const row = await prisma.channelConnection.findUnique({ where: { sellerId_platform: { sellerId: s.id, platform: "INSTAGRAM" } } });
+    assert.notEqual(row.accessToken, c.token);
+    assert.equal(cryptoService.decrypt(row.accessToken), c.token);
+    assert.deepEqual(await prisma.channelConnection.findUnique({ where: { id: wa.id } }), wa);
+  } finally { await cleanup(s); }
+});
+
+dbTest("Instagram simultaneous claims allow only one seller and reject replacement by another account", async t => {
+  const a = await seller(), b = await seller();
+  const c = credential();
+  const post = t.mock.method(axios as any, "post", accepted);
+  try {
+    const results = await Promise.allSettled([lifecycle.connectInstagramAccount(a.id, c), lifecycle.connectInstagramAccount(b.id, c)]);
+    assert.equal(results.filter(x => x.status === "fulfilled").length, 1);
+    assert.equal(post.mock.callCount(), 1);
+    const owner = await prisma.instagramAccountOwnership.findUnique({ where: { accountId: c.accountId }, include: { connection: true } });
+    assert.ok(owner);
+    await assert.rejects(lifecycle.connectInstagramAccount(owner.connection.sellerId, credential()), lifecycle.InstagramConflict);
+    assert.equal(post.mock.callCount(), 1);
+  } finally { await cleanup(a, b); }
+});
+
+dbTest("Subscription failure leaves a durable inactive reservation; reconnect uses the same connection", async t => {
+  const s = await seller(), c = credential();
+  let succeed = false;
+  t.mock.method(axios as any, "post", async () => { if (!succeed) throw new Error("simulated failure"); return accepted(); });
+  try {
+    await assert.rejects(lifecycle.connectInstagramAccount(s.id, c));
+    const row = await prisma.instagramAccountOwnership.findUnique({ where: { accountId: c.accountId }, include: { connection: true } });
+    assert.equal(row.connection.isActive, false);
+    assert.equal(row.webhookState, "PENDING");
+    succeed = true;
+    await lifecycle.connectInstagramAccount(s.id, { ...c, token: "new-token" });
+    const updated = await prisma.instagramAccountOwnership.findUnique({ where: { accountId: c.accountId }, include: { connection: true } });
+    assert.equal(updated.connectionId, row.connectionId);
+    assert.equal(updated.connection.isActive, true);
+    assert.equal(cryptoService.decrypt(updated.connection.accessToken), "new-token");
+  } finally { await cleanup(s); }
+});
+
+dbTest("Disconnect failure durably disables inbound processing; confirmed retry retains reservation", async t => {
+  const s = await seller(), c = credential();
+  let succeed = false;
+  t.mock.method(axios as any, "post", accepted);
+  t.mock.method(axios as any, "delete", async () => { if (!succeed) throw new Error("network timeout"); return accepted(); });
+  try {
+    await lifecycle.connectInstagramAccount(s.id, c);
+    assert.equal(await lifecycle.disconnectInstagram(s.id), false);
+    assert.equal((await lifecycle.instagramStatus(s.id)).connected, false);
+    assert.equal(await webhook.persistInstagramEvent(webhook.parseInstagramEvents(messageEvent(c.accountId))[0]), null);
+    succeed = true;
+    assert.equal(await lifecycle.disconnectInstagram(s.id), true);
+    const status = await lifecycle.instagramStatus(s.id);
+    assert.equal(status.reserved, true);
+    assert.equal(status.needsAttention, false);
+    assert.equal(status.webhookState, "DISCONNECTED");
+  } finally { await cleanup(s); }
+});
+
+dbTest("Inbound Instagram messages deduplicate concurrently and are isolated to the verified owner", async t => {
+  const s = await seller(), stranger = await seller(), c = credential();
+  t.mock.method(axios as any, "post", accepted);
+  try {
+    await lifecycle.connectInstagramAccount(s.id, c);
+    const event = webhook.parseInstagramEvents(messageEvent(c.accountId))[0];
+    const results = await Promise.all([webhook.persistInstagramEvent(event), webhook.persistInstagramEvent(event)]);
+    assert.equal(results.filter(Boolean).length, 1);
+    const row = await prisma.conversation.findFirst({ where: { sellerId: s.id, platform: "INSTAGRAM" } });
+    assert.equal(row.externalThreadId, c.accountId);
+    assert.equal(row.unreadCount, 1);
+    assert.equal(await prisma.message.count({ where: { conversationId: row.id } }), 1);
+    assert.equal(await prisma.$transaction((tx: any) => access.resolveConversationAccess(tx, row.id, stranger.id)), null);
+    assert.ok(await prisma.$transaction((tx: any) => access.resolveConversationAccess(tx, row.id, s.id)));
+    assert.equal(await webhook.persistInstagramEvent({ ...event, accountId: uniqueId() }), null);
+  } finally { await cleanup(s, stranger); }
+});
+
+dbTest("Text sends persist confirmed provider IDs, deduplicate echoes, and reject expired reply windows", async t => {
+  const s = await seller(), c = credential();
+  const customer = "12345678901234567890";
+  const outboundMid = "sent-id-" + uniqueId();
+  const post = t.mock.method(axios as any, "post", async (url: string, body: any) => {
+    if (url.endsWith("/subscribed_apps")) return accepted();
+    assert.equal(url.endsWith("/" + c.accountId + "/messages"), true);
+    assert.deepEqual(body, { recipient: { id: customer }, message: { text: "Reply" } });
+    return { data: { message_id: outboundMid, recipient_id: customer } };
+  });
+  try {
+    await lifecycle.connectInstagramAccount(s.id, c);
+    const incoming = await webhook.persistInstagramEvent(webhook.parseInstagramEvents(messageEvent(c.accountId, customer))[0]);
+    const sent = await messaging.sendInstagramConversationText(s.id, incoming.conversationId, "Reply");
+    assert.equal(sent.externalMessageId, outboundMid);
+    assert.equal(sent.status, "SENT");
+    assert.equal(await webhook.persistInstagramEvent({ accountId: c.accountId, customerId: customer, mid: outboundMid, text: "Reply", timestamp: new Date(), type: "text", echo: true }), null);
+    await prisma.message.update({ where: { id: incoming.id }, data: { createdAt: new Date(Date.now() - 25 * 3600000) } });
+    await assert.rejects(messaging.sendInstagramConversationText(s.id, incoming.conversationId, "Reply"), (e: any) => e.status === 409);
+    assert.equal(post.mock.callCount(), 2);
+  } finally { await cleanup(s); }
+});
+
+dbTest("Provider failures never record successful outbound messages, and downgraded sellers cannot send", async t => {
+  const s = await seller(), c = credential();
+  const post = t.mock.method(axios as any, "post", async (url: string) => {
+    if (url.endsWith("/subscribed_apps")) return accepted();
+    throw new Error("simulated token-sensitive Axios failure");
+  });
+  try {
+    await lifecycle.connectInstagramAccount(s.id, c);
+    const incoming = await webhook.persistInstagramEvent(webhook.parseInstagramEvents(messageEvent(c.accountId))[0]);
+    await assert.rejects(messaging.sendInstagramConversationText(s.id, incoming.conversationId, "Reply"), (e: any) => e.status === 502);
+    assert.equal(await prisma.message.count({ where: { conversationId: incoming.conversationId, direction: "OUTBOUND" } }), 0);
+    await prisma.seller.update({ where: { id: s.id }, data: { trialPlan: "starter" } });
+    await assert.rejects(messaging.sendInstagramConversationText(s.id, incoming.conversationId, "Reply"), (e: any) => e.status === 403);
+    assert.equal(post.mock.callCount(), 2);
+  } finally { await cleanup(s); }
+});
+
+dbTest("Instagram authorization fails closed for legacy rows and revoked shares; realtime is tenant-scoped", async t => {
+  const s = await seller(), recipient = await seller(), stranger = await seller(), c = credential();
+  t.mock.method(axios as any, "post", accepted);
+  try {
+    const legacy = await prisma.conversation.create({ data: { sellerId: stranger.id, platform: "INSTAGRAM",
+      customerName: "Unverified", externalUserId: "111", externalThreadId: c.accountId } });
+    assert.equal(await prisma.$transaction((tx: any) => access.resolveConversationAccess(tx, legacy.id, stranger.id)), null);
+    await lifecycle.connectInstagramAccount(s.id, c);
+    const incoming = await webhook.persistInstagramEvent(webhook.parseInstagramEvents(messageEvent(c.accountId))[0]);
+    const share = await prisma.conversationShare.create({ data: { conversationId: incoming.conversationId, ownerSellerId: s.id, sharedWithSellerId: recipient.id, isActive: true } });
+    assert.equal((await prisma.$transaction((tx: any) => access.resolveConversationAccess(tx, incoming.conversationId, recipient.id))).accessType, "SHARED");
+    const events: number[] = [];
+    const sockets = [s, recipient, stranger].map(x => ({ data: { sellerId: x.id }, emit: () => events.push(x.id) }));
+    const io = { in: () => ({ fetchSockets: async () => sockets, emit: () => {} }) };
+    const realtime = require("./conversationRealtime.service");
+    assert.equal(await realtime.emitAuthorizedConversationEvents(io, incoming.conversationId, [{ event: "new_message", payload: incoming }]), s.id);
+    assert.deepEqual(events, [s.id, recipient.id]);
+    await prisma.conversationShare.update({ where: { id: share.id }, data: { isActive: false } });
+    assert.equal(await prisma.$transaction((tx: any) => access.resolveConversationAccess(tx, incoming.conversationId, recipient.id)), null);
+    events.length = 0;
+    await realtime.emitAuthorizedConversationEvents(io, incoming.conversationId, [{ event: "new_message", payload: incoming }]);
+    assert.deepEqual(events, [s.id]);
+    await prisma.conversationShare.delete({ where: { id: share.id } });
+  } finally {
+    await prisma.conversationShare.deleteMany({ where: { ownerSellerId: s.id } });
+    await cleanup(s, recipient, stranger);
+  }
+});
+
+dbTest("Instagram disconnect waits for in-flight registration and finishes disabled", async t => {
+  const s = await seller(), c = credential();
+  let entered!: () => void, release!: () => void;
+  const subscribing = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  t.mock.method(axios as any, "post", async () => { entered(); await gate; return accepted(); });
+  t.mock.method(axios as any, "delete", accepted);
+  try {
+    const connect = lifecycle.connectInstagramAccount(s.id, c);
+    await Promise.race([subscribing, connect.then(() => { throw new Error("registration did not wait"); })]);
+    const disconnect = lifecycle.disconnectInstagram(s.id);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    release();
+    await connect;
+    assert.equal(await disconnect, true);
+    assert.equal((await lifecycle.instagramStatus(s.id)).webhookState, "DISCONNECTED");
+  } finally { release(); await cleanup(s); }
+});
+
+dbTest("Instagram revalidation refreshes a near-expiry token and preserves account identity", async t => {
+  const s = await seller(), c = { ...credential(), expiresAt: new Date(Date.now() + 2 * 86400000) };
+  t.mock.method(axios as any, "post", accepted);
+  t.mock.method(axios as any, "get", async (url: string) => url.endsWith("/refresh_access_token")
+    ? { data: { access_token: "refreshed-token", expires_in: 5184000 } }
+    : { data: { user_id: c.accountId, username: "ig_test" } });
+  try {
+    await lifecycle.connectInstagramAccount(s.id, c);
+    await lifecycle.validateInstagram(s.id);
+    const owner = await prisma.instagramAccountOwnership.findUnique({ where: { accountId: c.accountId }, include: { connection: true } });
+    assert.equal(cryptoService.decrypt(owner.connection.accessToken), "refreshed-token");
+    assert.ok(owner.tokenExpiresAt > c.expiresAt);
+  } finally { await cleanup(s); }
+});
+
+after(async () => { if (prisma) await prisma.$disconnect(); });

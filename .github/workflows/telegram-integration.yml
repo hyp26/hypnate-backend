@@ -46,6 +46,11 @@ jobs:
       META_REDIRECT_URI: http://localhost:3000/auth/callback
       WHATSAPP_VERIFY_TOKEN: local_test_whatsapp_verify_token
       WEBHOOK_BASE_URL: http://localhost:4000
+      INSTAGRAM_APP_ID: test_ig_app_id
+      INSTAGRAM_APP_SECRET: test_ig_app_secret
+      INSTAGRAM_REDIRECT_URI: http://localhost:4000/api/channels/instagram/callback
+      INSTAGRAM_WEBHOOK_VERIFY_TOKEN: test_ig_webhook_verify_token
+      INSTAGRAM_WEBHOOK_APP_SECRET: test_ig_webhook_app_secret
       CLOUDINARY_CLOUD_NAME: test-cloud
       CLOUDINARY_API_KEY: test-cloudinary-key
       CLOUDINARY_API_SECRET: test-cloudinary-secret
@@ -59,9 +64,13 @@ jobs:
       - run: npx prisma generate
       - run: npx prisma migrate deploy
       - run: npm run build
-      - name: Telegram and WhatsApp regression tests
+      - name: Instagram, Telegram and WhatsApp integration tests
         run: |
           node --test --test-concurrency=1 \
+            dist/services/instagramIntegration.db.test.js \
+            dist/services/conversationAccess.service.db.test.js \
+            dist/services/conversationRealtimeOwnership.db.test.js \
+            dist/controllers/conversation.controller.db.test.js \
             dist/middleware/authMiddleware.test.js \
             dist/services/chatAttachment.test.js \
             dist/services/messaging/chatMedia.test.js \

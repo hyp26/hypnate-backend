@@ -1,3 +1,4 @@
+import { instagramId, lockInstagramAccount, resolveInstagramOwner } from "./instagramOwnership.service";
 import prisma from "../prisma/client";
 import { logger } from "../utils/logger";
 import {
@@ -306,6 +307,15 @@ export const emitAuthorizedConversationEvents = async (
         }
 
         authorizedSellerId = owner.sellerId;
+      } else if (conversation.platform === "INSTAGRAM") {
+        const accountId = conversation.externalThreadId;
+        if (!instagramId(accountId)) return null;
+        await lockInstagramAccount(tx, accountId);
+        const current = await tx.conversation.findUnique({ where: { id: conversationId } });
+        const owner = await resolveInstagramOwner(tx, accountId, false);
+        if (!current || current.platform !== "INSTAGRAM" || current.externalThreadId !== accountId ||
+            !owner || current.sellerId !== owner.connection.sellerId) return null;
+        authorizedSellerId = owner.connection.sellerId;
       } else {
         /*
          * No WhatsApp ownership-transfer mechanism exists for

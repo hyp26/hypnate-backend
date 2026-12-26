@@ -1,6 +1,6 @@
 export type PlanId = "starter" | "pro" | "business";
 export type BillingCycle = "monthly" | "yearly";
-export type PlanFeature = "commerceWorkspace" | "catalogAi" | "advancedAnalytics" | "paymentLinks" | "hypnateX";
+export type PlanFeature = "commerceWorkspace" | "catalogAi" | "advancedAnalytics" | "paymentLinks" | "hypnateX" | "instagramMessaging";
 export type PlanChannel = "whatsapp" | "instagram" | "facebook" | "telegram";
 
 export const PLAN_RANK: Record<PlanId, number> = { starter: 1, pro: 2, business: 3 };
@@ -15,6 +15,7 @@ const FEATURE_MINIMUM_PLAN: Record<PlanFeature, PlanId> = {
   catalogAi: "starter", 
   advancedAnalytics: "pro", 
   paymentLinks: "pro", 
+  instagramMessaging: "pro",
   hypnateX: "business"
  };
 
@@ -45,3 +46,4 @@ export function hasPlanChannel(plan: unknown, channel: PlanChannel):
 
 export function requiredPlanForChannel(channel: PlanChannel): 
   PlanId { return CHANNEL_MINIMUM_PLAN[channel]; }
+

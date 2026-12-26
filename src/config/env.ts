@@ -120,6 +120,14 @@ const envSchema = z.object({
     .trim()
     .default("v25.0"),
 
+  // Optional until the Instagram app and webhook are configured.
+  INSTAGRAM_APP_ID: optionalString,
+  INSTAGRAM_APP_SECRET: optionalString,
+  INSTAGRAM_REDIRECT_URI: optionalUrl,
+  INSTAGRAM_WEBHOOK_VERIFY_TOKEN: optionalString,
+  INSTAGRAM_WEBHOOK_APP_SECRET: optionalString,
+  INSTAGRAM_GRAPH_VERSION: z.string().trim().default("v25.0"),
+
   WHATSAPP_VERIFY_TOKEN: z
     .string()
     .trim()

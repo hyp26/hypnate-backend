@@ -271,11 +271,37 @@ model ChannelConnection {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  instagramOwnership InstagramAccountOwnership?
   phoneOwnerships WhatsAppPhoneOwnership[]
 
   @@unique([sellerId, platform])
   @@index([sellerId])
   @@index([platform])
+}
+
+// One verified professional Instagram identity per connection, including
+// inactive reservations. Never infer ownership from a browser-supplied ID.
+model InstagramAccountOwnership {
+  accountId      String @id
+  connectionId   Int    @unique
+  connection     ChannelConnection @relation(fields: [connectionId], references: [id], onDelete: Restrict)
+  username       String
+  tokenExpiresAt DateTime
+  generation     String
+  webhookState   String @default("PENDING")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+// One-use OAuth state; only its digest is persisted. No tokens or OAuth codes.
+model InstagramOAuthState {
+  id        String @id
+  sellerId  Int
+  userId    Int
+  returnTo  String
+  expiresAt DateTime
+
+  @@index([sellerId, expiresAt])
 }
 
 // ─────────────────────────────────────────────

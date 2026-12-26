@@ -561,12 +561,12 @@ const transferToB = async (
     });
 
     it("continues to authorize non-WhatsApp conversations by seller ownership", async () => {
-      const seller = await createSeller("instagram");
+      const seller = await createSeller("telegram");
 
       const conversation = await createConversation(
         seller.id,
         "",
-        "INSTAGRAM"
+        "TELEGRAM"
       );
 
       const message = await createUnreadMessage(conversation.id);
@@ -767,3 +767,4 @@ const transferToB = async (
 
   }
 );
+
