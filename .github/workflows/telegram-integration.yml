@@ -77,6 +77,10 @@ jobs:
 
           ready=false
           for attempt in {1..30}; do
+            if [[ "$(docker inspect --format '{{.State.Running}}' hypnate-ci-api)" != true ]]; then
+              docker logs hypnate-ci-api
+              exit 1
+            fi
             if docker exec hypnate-ci-api node -e 'fetch("http://127.0.0.1:4000/api/health", {signal: AbortSignal.timeout(2000)}).then(async r => { if (r.status !== 200 || (await r.json()).status !== "ok") process.exitCode = 1; }).catch(() => { process.exitCode = 1; })'; then
               ready=true
               break
