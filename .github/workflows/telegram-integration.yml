@@ -1,89 +1,184 @@
+# This name and the telegram job ID are retained for existing required checks.
 name: Telegram integration checks
+
 on:
-  push:
-    branches: [feat/telegram-complete-lifecycle, fix/session-refresh-telegram, fix/telegram-unused-bot-recovery, feat/private-chat-media]
   pull_request:
-    paths:
-      - 'src/**'
-      - 'prisma/**'
-      - 'package*.json'
-      - '.github/workflows/telegram-integration.yml'
+  push:
+    branches:
+      - main
+      - feat/telegram-complete-lifecycle
+      - fix/session-refresh-telegram
+      - fix/telegram-unused-bot-recovery
+      - feat/private-chat-media
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   telegram:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:15
-        env:
-          POSTGRES_USER: telegram_test
-          POSTGRES_PASSWORD: telegram_test_local_only
-          POSTGRES_DB: telegram_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U telegram_test -d telegram_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      NODE_ENV: test
-      DATABASE_URL: postgresql://telegram_test:telegram_test_local_only@127.0.0.1:5432/telegram_test?schema=public
-      TEST_DATABASE_URL: postgresql://telegram_test:telegram_test_local_only@127.0.0.1:5432/telegram_test?schema=public
-      JWT_SECRET: local_test_jwt_secret_12345678901234567890
-      REFRESH_SECRET: local_test_refresh_secret_12345678901234567890
-      ENCRYPTION_KEY: local_test_encryption_key_12345678901234567890
-      INTERNAL_API_KEY: local_test_internal_api_key_12345678901234567890
-      FRONTEND_URL: http://localhost:3000
-      RESEND_API_KEY: re_test_placeholder
-      CONTACT_NOTIFICATION_EMAIL: test@example.com
-      CONTACT_FROM_EMAIL: Hypnate Test <test@example.com>
-      META_APP_ID: test_meta_app_id
-      META_APP_SECRET: test_meta_app_secret
-      META_REDIRECT_URI: http://localhost:3000/auth/callback
-      WHATSAPP_VERIFY_TOKEN: local_test_whatsapp_verify_token
-      WEBHOOK_BASE_URL: http://localhost:4000
-      INSTAGRAM_APP_ID: test_ig_app_id
-      INSTAGRAM_APP_SECRET: test_ig_app_secret
-      INSTAGRAM_REDIRECT_URI: http://localhost:4000/api/channels/instagram/callback
-      INSTAGRAM_WEBHOOK_VERIFY_TOKEN: test_ig_webhook_verify_token
-      INSTAGRAM_WEBHOOK_APP_SECRET: test_ig_webhook_app_secret
-      FACEBOOK_APP_ID: '123456789012345'
-      FACEBOOK_APP_SECRET: test_fb_app_secret
-      FACEBOOK_REDIRECT_URI: http://localhost:4000/api/channels/facebook/callback
-      FACEBOOK_WEBHOOK_VERIFY_TOKEN: test_fb_webhook_verify_token
-      CLOUDINARY_CLOUD_NAME: test-cloud
-      CLOUDINARY_API_KEY: test-cloudinary-key
-      CLOUDINARY_API_SECRET: test-cloudinary-secret
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
-          node-version: '22'
-          cache: npm
-      - run: npm ci
-      - run: npx prisma generate
-      - run: npx prisma migrate deploy
-      - run: npm run build
-      - name: Facebook, Instagram, Telegram and WhatsApp integration tests
-        run: |
-          node --test --test-concurrency=1 \
-            dist/services/facebookIntegration.db.test.js \
-            dist/services/instagramIntegration.db.test.js \
-            dist/services/conversationAccess.service.db.test.js \
-            dist/services/conversationRealtimeOwnership.db.test.js \
-            dist/controllers/conversation.controller.db.test.js \
-            dist/middleware/authMiddleware.test.js \
-            dist/services/chatAttachment.test.js \
-            dist/services/messaging/chatMedia.test.js \
-            dist/services/chatAttachment.db.test.js \
-            dist/controllers/channel.controller.telegram.db.test.js \
-            dist/controllers/webhook/telegram/incoming.controller.test.js \
-            dist/controllers/webhook/telegram/incoming.controller.db.test.js \
-            dist/services/whatsappOwnership.service.test.js \
-            dist/services/whatsappOwnership.db.test.js \
-            dist/controllers/webhook/whatsapp/statusWebhookOwnership.db.test.js
+          persist-credentials: false
 
+      - name: Build candidate image (Node 22, linux/amd64, lockfile + Prisma + TypeScript)
+        run: |
+          docker build --pull --platform linux/amd64 \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "hypnate-ci:$GITHUB_SHA" .
+
+      - name: Start isolated PostgreSQL 17
+        run: |
+          docker network create --internal hypnate-ci
+          docker run -d --name hypnate-ci-postgres \
+            --network hypnate-ci --network-alias postgres \
+            -e POSTGRES_USER=hypnate_ci -e POSTGRES_PASSWORD=ci_test_only \
+            -e POSTGRES_DB=hypnate_ci postgres:17
+          for attempt in {1..30}; do
+            if docker exec hypnate-ci-postgres pg_isready -h 127.0.0.1 -U hypnate_ci -d hypnate_ci; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs hypnate-ci-postgres
+          exit 1
+
+      - name: Apply and validate migrations on disposable database
+        run: |
+          docker run --rm --network hypnate-ci --env-file .github/ci/test.env \
+            "hypnate-ci:$GITHUB_SHA" npm run deploy:migrate
+          docker run --rm --network hypnate-ci --env-file .github/ci/test.env \
+            "hypnate-ci:$GITHUB_SHA" ./node_modules/.bin/prisma migrate status
+
+      - name: Smoke-test runtime with restricted database role
+        run: |
+          docker exec -i hypnate-ci-postgres psql -U hypnate_ci -d hypnate_ci -X -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE hypnate_ci_app LOGIN PASSWORD 'ci_app_only';
+          GRANT CONNECT ON DATABASE hypnate_ci TO hypnate_ci_app;
+          GRANT USAGE ON SCHEMA public TO hypnate_ci_app;
+          GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO hypnate_ci_app;
+          GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO hypnate_ci_app;
+          REVOKE ALL ON TABLE public._prisma_migrations FROM hypnate_ci_app;
+          SQL
+
+          docker run -d --name hypnate-ci-api --init --network hypnate-ci \
+            --env-file .github/ci/test.env \
+            -e NODE_ENV=production -e TEST_DATABASE_URL= \
+            -e DATABASE_URL='postgresql://hypnate_ci_app:ci_app_only@postgres:5432/hypnate_ci?schema=public' \
+            "hypnate-ci:$GITHUB_SHA"
+
+          ready=false
+          for attempt in {1..30}; do
+            if [[ "$(docker inspect --format '{{.State.Running}}' hypnate-ci-api)" != true ]]; then
+              docker logs hypnate-ci-api
+              exit 1
+            fi
+            if docker exec hypnate-ci-api node -e 'fetch("http://127.0.0.1:4000/api/health", {signal: AbortSignal.timeout(2000)}).then(async r => { if (r.status !== 200 || (await r.json()).status !== "ok") process.exitCode = 1; }).catch(() => { process.exitCode = 1; })'; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          if [[ "$ready" != true ]]; then
+            docker logs hypnate-ci-api
+            exit 1
+          fi
+
+          docker exec hypnate-ci-api node -e '
+            const { PrismaClient } = require("@prisma/client");
+            const prisma = new PrismaClient();
+            (async () => {
+              try {
+                await prisma.seller.count();
+                console.log("Restricted runtime database query passed");
+              } finally {
+                await prisma.$disconnect();
+              }
+            })().catch(() => { process.exitCode = 1; });
+          '
+          docker stop hypnate-ci-api
+
+      - name: Run existing Facebook, Instagram, Telegram and WhatsApp regression tests
+        run: |
+          docker run --rm --network hypnate-ci --env-file .github/ci/test.env \
+            "hypnate-ci:$GITHUB_SHA" npm test
+
+      - name: Save the exact tested image for publication
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          cd "$RUNNER_TEMP"
+          docker save "hypnate-ci:$GITHUB_SHA" | gzip -1 > hypnate-image.tar.gz
+          sha256sum hypnate-image.tar.gz > hypnate-image.tar.gz.sha256
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: tested-backend-image
+          path: |
+            ${{ runner.temp }}/hypnate-image.tar.gz
+            ${{ runner.temp }}/hypnate-image.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
+          overwrite: true
+
+      - name: Clean up disposable containers and network
+        if: always()
+        run: |
+          docker rm -f hypnate-ci-api hypnate-ci-postgres 2>/dev/null || true
+          docker network rm hypnate-ci 2>/dev/null || true
+
+  publish:
+    # Pull requests and manual CI runs never receive package-write access.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: telegram
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: tested-backend-image
+          path: ${{ runner.temp }}/tested-image
+
+      - name: Verify, load and tag tested candidate
+        run: |
+          cd "$RUNNER_TEMP/tested-image"
+          sha256sum -c hypnate-image.tar.gz.sha256
+          docker load -i hypnate-image.tar.gz
+          local_image="hypnate-ci:$GITHUB_SHA"
+          revision="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$local_image")"
+          test "$revision" = "$GITHUB_SHA"
+          registry_image="ghcr.io/hyp26/hypnate-backend:sha-$GITHUB_SHA"
+          docker tag "$local_image" "$registry_image"
+          echo "REGISTRY_IMAGE=$registry_image" >> "$GITHUB_ENV"
+
+      - name: Publish commit-tagged image and record digest
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$REGISTRY_IMAGE" | tee "$RUNNER_TEMP/push.log"
+          digest="$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' "$RUNNER_TEMP/push.log" | tail -1)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          {
+            echo '### Tested backend image'
+            printf 'Commit: `%s`\n\n' "$GITHUB_SHA"
+            printf 'Tag: `%s`\n\n' "$REGISTRY_IMAGE"
+            printf 'Deploy by digest: `%s@%s`\n\n' "ghcr.io/hyp26/hypnate-backend" "$digest"
+            echo 'Published only. No production deployment or migration was triggered.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Log out of registry
+        if: always()
+        run: docker logout ghcr.io

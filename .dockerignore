@@ -1,4 +1,34 @@
-node_modules
-npm-debug.log
-dist
-.env
+# Allow only required build inputs. Never send the Git history, local
+# uploads, backups, deployment configuration or CI credentials to Docker.
+**
+!Dockerfile
+!package.json
+!package-lock.json
+!tsconfig.json
+!src
+!src/**
+!prisma
+!prisma/**
+!scripts
+!scripts/**
+
+# Defense in depth for files inside allowed directories.
+**/.git
+**/.git/**
+**/.env*
+**/*.env
+**/*.env.*
+**/.npmrc
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.dump
+**/*.backup
+**/backups
+**/backups/**
+**/uploads
+**/uploads/**
+**/node_modules
+**/node_modules/**
+**/*.log
