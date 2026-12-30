@@ -12,9 +12,9 @@ function isolatedDatabase() {
       url.pathname === "/hypnate_ci" && url.username === "hypnate_ci";
   } catch { return false; }
 }
-async function call(sellerId: number, products: unknown[], role = "SELLER") {
+async function call(sellerId: number, products: unknown[], role = "SELLER", fillMissingImages = false) {
   const response: { status: number; body?: any } = { status: 200 };
-  const req: any = { user: { role, sellerId }, body: { products } };
+  const req: any = { user: { role, sellerId }, body: { products, fillMissingImages } };
   const res: any = {
     status(code: number) { response.status = code; return this; },
     json(body: unknown) { response.body = body; return this; },
@@ -37,10 +37,18 @@ test("workspace import is tenant scoped, append-only and safe against concurrent
     assert.deepEqual(results.map(r => r.body.imported).sort(), [0, 1]);
     const duplicate = await call(a.id, [{ ...row, price: 900 }]);
     assert.equal(duplicate.body.skipped, 1);
+    const imageUrl = "https://media.hypnate.in/products/test.jpg";
+    const repair = await call(a.id, [{ ...row, price: 900, stock: 99, imageUrl }], "SELLER", true);
+    assert.equal(repair.body.updatedImages, 1);
+    const second = await call(a.id, [{ ...row, imageUrl: "https://media.hypnate.in/products/other.jpg" }], "SELLER", true);
+    assert.equal(second.body.updatedImages, 0);
     const products = await prisma.product.findMany({ where: { sellerId: { in: ids } }, orderBy: { sellerId: "asc" } });
     assert.equal(products.length, 2);
     assert.equal(products.find(p => p.sellerId === a.id)?.price, 299);
     assert.equal(products.find(p => p.sellerId === b.id)?.price, 50);
+    assert.equal(products.find(p => p.sellerId === a.id)?.stock, 2);
+    assert.equal(products.find(p => p.sellerId === a.id)?.imageUrl, imageUrl);
+    assert.equal(products.find(p => p.sellerId === b.id)?.imageUrl, null);
   } finally {
     await prisma.product.deleteMany({ where: { sellerId: { in: ids } } });
     await prisma.seller.deleteMany({ where: { id: { in: ids } } });

@@ -2,7 +2,7 @@ FROM node:22-bookworm-slim
 
 # Prisma's native engines need OpenSSL and a trusted certificate store.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends openssl ca-certificates && \
+    apt-get install -y --no-install-recommends openssl ca-certificates poppler-utils util-linux && \
     rm -rf /var/lib/apt/lists/* && \
     mkdir -p /app/uploads && chown -R node:node /app
 
