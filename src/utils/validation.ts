@@ -2,9 +2,9 @@ import { z } from "zod";
 
 // Match the existing Add/Edit Product forms and the nullable Prisma fields.
 // An omitted optional field is left alone on PATCH/PUT; null or blank clears it.
-const numberInput = z.union([z.number(), z.string().trim().min(1)]);
-const positivePrice = numberInput.pipe(z.coerce.number().finite().positive().max(1e12));
-const stock = numberInput.pipe(z.coerce.number().int().nonnegative().max(2147483647));
+const numberInput = z.union([z.number(), z.string().trim().min(1)]).transform(value => Number(value));
+const positivePrice = numberInput.pipe(z.number().finite().positive().max(1e12));
+const stock = numberInput.pipe(z.number().int().nonnegative().max(2147483647));
 const nullableText = (max: number) => z.string().trim().max(max).nullable().transform(value => value || null).optional();
 const imageUrl = z.string().trim().max(2048).nullable().transform(value => value || null)
   .refine(value => {
