@@ -201,6 +201,16 @@ const envSchema = z.object({
     .min(1, "CLOUDINARY_API_SECRET is required"),
 
   // ---------------------------------------------------------------------------
+  // Cloudflare R2 — opt-in, with an old-image-compatible mirror mode.
+  MEDIA_STORAGE_MODE: z.enum(["cloudinary", "r2-mirror", "r2"]).default("cloudinary"),
+  R2_ACCOUNT_ID: optionalString,
+  R2_ACCESS_KEY_ID: optionalString,
+  R2_SECRET_ACCESS_KEY: optionalString,
+  R2_PUBLIC_BUCKET: optionalString,
+  R2_PRIVATE_BUCKET: optionalString,
+  R2_PUBLIC_BASE_URL: optionalUrl,
+
+  // ---------------------------------------------------------------------------
   // Authentication configuration
   // ---------------------------------------------------------------------------
 
@@ -255,7 +265,25 @@ const envSchema = z.object({
   RAZORPAY_PLAN_BUSINESS_YEARLY: optionalString,
 });
 
-const parsed = envSchema.safeParse(process.env);
+const parsed = envSchema.superRefine((env, ctx) => {
+  if (env.MEDIA_STORAGE_MODE === "cloudinary") return;
+  const requireField = (path: string, valid: boolean) => {
+    if (!valid) ctx.addIssue({ code: "custom", path: [path], message: "Valid R2 configuration required" });
+  };
+  requireField("R2_ACCOUNT_ID", /^[a-f0-9]{32}$/i.test(env.R2_ACCOUNT_ID ?? ""));
+  requireField("R2_ACCESS_KEY_ID", Boolean(env.R2_ACCESS_KEY_ID));
+  requireField("R2_SECRET_ACCESS_KEY", Boolean(env.R2_SECRET_ACCESS_KEY));
+  const bucket = (value?: string) => /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(value ?? "");
+  requireField("R2_PUBLIC_BUCKET", bucket(env.R2_PUBLIC_BUCKET));
+  requireField("R2_PRIVATE_BUCKET", bucket(env.R2_PRIVATE_BUCKET) && env.R2_PRIVATE_BUCKET !== env.R2_PUBLIC_BUCKET);
+  let validOrigin = false;
+  try {
+    const u = new URL(env.R2_PUBLIC_BASE_URL ?? "");
+    validOrigin = u.protocol === "https:" && !u.username && !u.password &&
+      !u.port && u.pathname === "/" && !u.search && !u.hash;
+  } catch { /* Invalid origin. */ }
+  requireField("R2_PUBLIC_BASE_URL", validOrigin);
+}).safeParse(process.env);
 
 if (!parsed.success) {
   const issues = parsed.error.issues
