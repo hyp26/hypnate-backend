@@ -2,12 +2,20 @@ import { v2 as cloudinary } from "cloudinary";
 import streamifier from "streamifier";
 import { ENV } from "../config/env";
 
-cloudinary.config({
-  cloud_name: ENV.CLOUDINARY_CLOUD_NAME,
-  api_key: ENV.CLOUDINARY_API_KEY,
-  api_secret: ENV.CLOUDINARY_API_SECRET,
-  secure: true,
-});
+// Lazy configuration: R2-only startup does not require or use Cloudinary.
+export function getLegacyCloudinary() {
+  if (ENV.MEDIA_STORAGE_MODE === "r2" || !ENV.CLOUDINARY_CLOUD_NAME ||
+      !ENV.CLOUDINARY_API_KEY || !ENV.CLOUDINARY_API_SECRET) {
+    throw new Error("Legacy media storage disabled");
+  }
+  cloudinary.config({
+    cloud_name: ENV.CLOUDINARY_CLOUD_NAME,
+    api_key: ENV.CLOUDINARY_API_KEY,
+    api_secret: ENV.CLOUDINARY_API_SECRET,
+    secure: true,
+  });
+  return cloudinary;
+}
 
 export function uploadBufferToCloudinary(
   buffer: Buffer,
@@ -18,7 +26,7 @@ export function uploadBufferToCloudinary(
     public_id: string;
   }>((resolve, reject) => {
     const uploadStream =
-      cloudinary.uploader.upload_stream(
+      getLegacyCloudinary().uploader.upload_stream(
         { folder },
         (error, result) => {
           if (error) {

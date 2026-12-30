@@ -3,7 +3,7 @@ import multer from "multer";
 import { verifyToken } from "../middleware/authMiddleware";
 import { requirePlanFeature } from "../middleware/plan.middleware";
 import { cloudUpload } from "../middleware/upload.middleware";
-import { uploadBufferToCloudinary } from "../utils/cloudinary";
+import { uploadPublicImage } from "../services/publicMediaStorage.service";
 import {
   hasValidImageExtension,
   hasValidImageSignature,
@@ -46,8 +46,9 @@ router.post(
         });
       }
 
-      const result = await uploadBufferToCloudinary(
+      const result = await uploadPublicImage(
         req.file.buffer,
+        req.file.mimetype,
         "products"
       );
 
