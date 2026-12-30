@@ -1,11 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Readable } from "node:stream";
+import { spawnSync } from "node:child_process";
 import { S3Client, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
 import axios from "axios";
 import { ENV } from "../config/env";
 import { makePublicImageKey, validPrivateMediaKey, isMissingR2Object, readR2PrivateMedia, writeR2PrivateMedia, uploadR2PublicImage } from "./r2MediaStorage.service";
-import { readPrivateChatMedia } from "./chatMediaStorage.service";
+import { readPrivateChatMedia, storePrivateChatMedia } from "./chatMediaStorage.service";
+import { getLegacyCloudinary } from "../utils/cloudinary";
 import { MAX_CHAT_ATTACHMENT_BYTES } from "./chatAttachmentReference.service";
 
 const key = "hypnate-private-chat/" + "a".repeat(64) + ".jpg";
@@ -120,4 +122,38 @@ test("legacy fallback happens only for missing objects; default mode uses legacy
     assert.deepEqual(await readPrivateChatMedia(key), jpeg);
     assert.equal(reads, 2);
   } finally { S3Client.prototype.send = original; axios.get = originalGet; restore(); }
+});
+
+test("R2-only imports and writes without any Cloudinary credentials", async () => {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env, MEDIA_STORAGE_MODE: "r2", R2_ACCOUNT_ID: "a".repeat(32),
+    R2_ACCESS_KEY_ID: "fake-access", R2_SECRET_ACCESS_KEY: "fake-secret",
+    R2_PUBLIC_BUCKET: "test-public", R2_PRIVATE_BUCKET: "test-private",
+    R2_PUBLIC_BASE_URL: "https://media.example.test",
+    CLOUDINARY_CLOUD_NAME: "", CLOUDINARY_API_KEY: "", CLOUDINARY_API_SECRET: "",
+  };
+  const startup = spawnSync(process.execPath, ["-e",
+    "require('./dist/services/chatMediaStorage.service'); require('./dist/services/publicMediaStorage.service');"
+  ], { env, encoding: "utf8" });
+  assert.equal(startup.status, 0, startup.stderr);
+  const mirror = spawnSync(process.execPath, ["-e", "require('./dist/config/env')"], {
+    env: { ...env, MEDIA_STORAGE_MODE: "r2-mirror" }, encoding: "utf8",
+  });
+  assert.notEqual(mirror.status, 0);
+
+  const restore = configure(), original = S3Client.prototype.send;
+  try {
+    Object.assign(ENV, { MEDIA_STORAGE_MODE: "r2", CLOUDINARY_CLOUD_NAME: undefined,
+      CLOUDINARY_API_KEY: undefined, CLOUDINARY_API_SECRET: undefined });
+    assert.throws(getLegacyCloudinary, /disabled/);
+    let writes = 0;
+    S3Client.prototype.send = (async (command: PutObjectCommand) => {
+      assert.ok(command instanceof PutObjectCommand);
+      assert.equal(command.input.Bucket, "test-private");
+      writes++;
+      return {};
+    }) as unknown as typeof original;
+    await storePrivateChatMedia(key, jpeg);
+    assert.equal(writes, 1);
+  } finally { S3Client.prototype.send = original; restore(); }
 });
