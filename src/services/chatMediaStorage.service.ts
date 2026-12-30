@@ -81,7 +81,8 @@ export async function readPrivateChatMedia(key: string): Promise<Buffer> {
     try {
       return await readR2PrivateMedia(key);
     } catch (error) {
-      if (!isMissingR2Object(error)) throw new Error("Private attachment read failed");
+      if (ENV.MEDIA_STORAGE_MODE !== "r2-mirror" || !isMissingR2Object(error))
+        throw new Error("Private attachment read failed");
     }
   }
   return readCloudinaryPrivateMedia(key);
