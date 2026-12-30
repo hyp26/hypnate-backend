@@ -185,20 +185,9 @@ const envSchema = z.object({
   // Cloudinary
   // ---------------------------------------------------------------------------
 
-  CLOUDINARY_CLOUD_NAME: z
-    .string()
-    .trim()
-    .min(1, "CLOUDINARY_CLOUD_NAME is required"),
-
-  CLOUDINARY_API_KEY: z
-    .string()
-    .trim()
-    .min(1, "CLOUDINARY_API_KEY is required"),
-
-  CLOUDINARY_API_SECRET: z
-    .string()
-    .trim()
-    .min(1, "CLOUDINARY_API_SECRET is required"),
+  CLOUDINARY_CLOUD_NAME: optionalString,
+  CLOUDINARY_API_KEY: optionalString,
+  CLOUDINARY_API_SECRET: optionalString,
 
   // ---------------------------------------------------------------------------
   // Cloudflare R2 — opt-in, with an old-image-compatible mirror mode.
@@ -266,6 +255,11 @@ const envSchema = z.object({
 });
 
 const parsed = envSchema.superRefine((env, ctx) => {
+  if (env.MEDIA_STORAGE_MODE !== "r2") {
+    for (const path of ["CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET"] as const) {
+      if (!env[path]) ctx.addIssue({ code: "custom", path: [path], message: "Required for legacy or mirror media storage" });
+    }
+  }
   if (env.MEDIA_STORAGE_MODE === "cloudinary") return;
   const requireField = (path: string, valid: boolean) => {
     if (!valid) ctx.addIssue({ code: "custom", path: [path], message: "Valid R2 configuration required" });
