@@ -1,12 +1,17 @@
-# R2 rollout (no schema migration)
+# R2 rollout — fresh media start (no schema migration)
+
+The operator confirmed that existing Cloudinary assets are test media and must
+not be transferred to R2. Retain all business records, conversation text,
+products, orders, accounts and reviewer access. Do not delete Cloudinary objects
+or change historical DB references automatically.
 
 ## Production invariants
 
-- The existing API/media routes, tenant access checks, OAuth and webhooks remain intact.
+- Existing API routes, tenant access checks, OAuth and webhooks remain intact.
 - Standard public bucket: `hypnate-public-media`, custom domain `media.hypnate.in`.
-- Standard private bucket: `hypnate-private-media`, no custom domain or r2.dev access.
-- Scope the R2 S3-compatible object token to these two buckets; keep credentials in root-owned production environment configuration, never in Git, frontend variables or logs.
-- Existing Cloudinary configuration remains required while migration is in progress.
+- Standard private bucket: `hypnate-private-media`, no custom domain or r2.dev.
+- Scope the R2 object token to these buckets; credentials stay in root-owned
+  production environment configuration, never in Git, frontend or logs.
 
 ## Configuration
 
@@ -20,18 +25,39 @@ R2_PRIVATE_BUCKET=hypnate-private-media
 R2_PUBLIC_BASE_URL=https://media.hypnate.in
 ```
 
-Modes:
-- `cloudinary`: old behavior, no R2 calls.
-- `r2-mirror`: validated public product uploads use R2, private attachment writes use both providers. Private reads prefer R2 and fall back only on explicit missing keys. Keep this mode during evaluation and backfill.
-- `r2`: both new media flows use R2. Private reads no longer fall back; **do not enable** until all private records have been copied and verified and all remaining Cloudinary references have been handled. The old image will not read new R2-only private keys; rollback must use the R2-capable image in mirror mode.
+- `cloudinary`: default, legacy behavior. Requires Cloudinary credentials.
+- `r2-mirror`: new catalog images use R2; new private writes use both providers
+  during the short verification window. Private reads prefer R2 and fall back
+  only when the object is explicitly absent. Requires both configurations.
+  No historical assets are copied.
+- `r2`: new public and private writes use R2. Private reads never call Cloudinary
+  and Cloudinary credentials are optional. Existing Cloudinary-only objects are
+  not readable. Never roll back to the old image after R2-only writes without
+  accepting that the old image cannot read those new private attachments.
 
 ## Verification and cutover
 
-1. Confirm complete repository-wide Cloudinary usage inventory, green CI, private bucket access disabled, and public custom domain active. Run the candidate in rehearsal first.
-2. With candidate image in mirror mode and appropriate DB access, use `node dist/scripts/inventoryLegacyMedia.js` (read-only, counts only). Inspect all URL-bearing columns, including JSON and HTML, and classify public versus private. Treat unknown references as blockers.
-3. Run `node dist/scripts/backfillR2PrivateMedia.js inventory`, then `copy`, then `verify`. Private keys are preserved, original and copy bytes compared, and database records untouched. Results contain counts only or failing numeric record IDs.
-4. Existing public Cloudinary URLs are deliberately not rewritten in this initial change. Generate a reviewed mapping, copy exact public bytes with verified MIME, verify delivery through the new domain, and update references transactionally with a backup. Never publish private attachments or unknown chat assets.
-5. Test new and old attachments on each messaging platform, product upload and listing, seller and admin sign-in, reviewer login, refresh/range/video/document behavior, and cross-tenant denial. Confirm public domain requires no Cloudinary redirect and private bucket has no public access.
-6. Before changing to R2-only, repeat private verification after mirror deployment and confirm there are no unhandled Cloudinary references or traffic dependencies. R2-only is a separate controlled configuration change, and Cloudinary removal is a separate final step. Do not delete Cloudinary objects or revoke credentials until verification and rollback readiness are established.
+1. Confirm CI, public domain, private access settings and AWS-to-R2 integration.
+2. Read-only inventory: `node dist/scripts/inventoryLegacyMedia.js`. Inspect
+   all URL-bearing columns (including JSON/HTML) and legacy attachment states.
+3. Take a production database backup and record the exact legacy references and
+   attachment state before changing anything. Keep the original backend image,
+   Cloudinary account and credentials available until verification is complete.
+4. Use mirror mode for the brief rollback-compatible acceptance window, or
+   use R2-only with the stated old-image rollback limitation. No old files are
+   copied in either mode.
+5. Test new media in all four messaging channels, product uploads, tenant
+   isolation, existing reviewer login/access and live health. Add fresh test
+   media as needed for the reviewer.
+6. Clear only reviewed obsolete media references using guarded updates, never
+   delete business records. Preserve valid R2 media and other non-Cloudinary
+   assets. For expired private attachments, preserve message and attachment
+   metadata where appropriate and mark unavailable; never retry/download
+   discarded Cloudinary-only bytes as part of cleanup. Inspect non-nullable and
+   embedded references separately. Verify there are no unexpected references.
+7. Set `MEDIA_STORAGE_MODE=r2`; use the R2-capable image for subsequent
+   configuration rollback. Retest new and existing R2 media and reviewer
+   access before revoking Cloudinary credentials or deleting legacy storage.
 
-Public migration is not implemented by this initial PR. No production config change is performed by merging this branch.
+Merging this branch performs no production configuration changes, DB updates, or
+media transfer. Cleanup requires a separately reviewed inventory and backup.
