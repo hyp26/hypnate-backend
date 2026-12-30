@@ -34,3 +34,22 @@ test("repeat imports skip same-name/category records without overwriting", () =>
   const fresh = selectNewCatalogRows([row, { ...row, name: "  bottle ", price: 99 }, { ...row, category: "Outdoor" }, { name: "Mug", price: 10, stock: 0 }], [{ name: "BOTTLE", category: "drinkware" }]);
   assert.deepEqual(fresh.map(x => [x.name, x.category]), [["Bottle", "Outdoor"], ["Mug", undefined]]);
 });
+
+import { parsePdfLayout, matchPdfPhotos } from "./pdfCatalogImages";
+
+test("PDF photo suggestions use spatial proximity rather than AI result order", () => {
+  const xml = '<page number="1">' +
+    '<image top="145" left="57" width="210" height="210" src="/tmp/catalog-1_1.jpg"/>' +
+    '<image top="145" left="328" width="210" height="210" src="/tmp/catalog-1_2.jpg"/>' +
+    '<image top="465" left="57" width="210" height="210" src="/tmp/catalog-1_3.jpg"/>' +
+    '<image top="465" left="328" width="210" height="210" src="/tmp/catalog-1_4.jpg"/>' +
+    '<text top="381" left="48" width="115" height="12"><b>Ocean Steel Bottle</b></text>' +
+    '<text top="381" left="319" width="117" height="12">Sand Ceramic Mug</text>' +
+    '<text top="701" left="48" width="139" height="12">Everyday Canvas Tote</text>' +
+    '<text top="701" left="319" width="136" height="12">Midnight Headphones</text></page>';
+  const layout = parsePdfLayout(xml);
+  assert.deepEqual(matchPdfPhotos(["Midnight Headphones", "Ocean Steel Bottle", "Sand Ceramic Mug", "Everyday Canvas Tote", "Unknown"], layout),
+    ["photo-4", "photo-1", "photo-2", "photo-3", null]);
+  assert.deepEqual(matchPdfPhotos(["Ocean Steel Bottle", "Ocean Steel Bottle"], layout), [null, null]);
+  assert.deepEqual(matchPdfPhotos(["Ocean Steel Bottle"], { ...layout, photos: [...layout.photos, { ...layout.photos[0], id: "ambiguous" }] }), [null]);
+});
