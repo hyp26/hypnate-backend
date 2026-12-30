@@ -1,24 +1,18 @@
 import axios from "axios";
-import { v2 as cloudinary } from "cloudinary";
+import { getLegacyCloudinary } from "../utils/cloudinary";
 import { ENV } from "../config/env";
 import { MAX_CHAT_ATTACHMENT_BYTES } from "./chatAttachmentReference.service";
 import { validPrivateMediaKey as validKey, readR2PrivateMedia, writeR2PrivateMedia, isMissingR2Object } from "./r2MediaStorage.service";
 
 // Separate from public product-upload helpers. Never expose the signed
 // delivery URL to the browser; the conversation endpoint proxies the bytes.
-cloudinary.config({
-  cloud_name: ENV.CLOUDINARY_CLOUD_NAME,
-  api_key: ENV.CLOUDINARY_API_KEY,
-  api_secret: ENV.CLOUDINARY_API_SECRET,
-  secure: true,
-});
 
 const storeCloudinaryPrivateMedia = (key: string, bytes: Buffer): Promise<void> => {
   if (!validKey(key) || !bytes.length || bytes.length > MAX_CHAT_ATTACHMENT_BYTES) {
     return Promise.reject(new Error("Invalid chat attachment"));
   }
   return new Promise((resolve, reject) => {
-    const stream = cloudinary.uploader.upload_stream({
+    const stream = getLegacyCloudinary().uploader.upload_stream({
       public_id: key,
       resource_type: "raw",
       type: "authenticated",
@@ -41,7 +35,7 @@ const storeCloudinaryPrivateMedia = (key: string, bytes: Buffer): Promise<void> 
 export async function readCloudinaryPrivateMedia(key: string): Promise<Buffer> {
   if (!validKey(key)) throw new Error("Invalid private attachment key");
   try {
-    const url = cloudinary.url(key, {
+    const url = getLegacyCloudinary().url(key, {
       resource_type: "raw", type: "authenticated", sign_url: true, secure: true,
     });
     const parsed = new URL(url);
