@@ -3,6 +3,7 @@ import * as XLSX from "xlsx";
 import { z } from "zod";
 import { extractTextFromFile } from "./extractText";
 import { extractProductsWithAI } from "./aiExtractProducts";
+import { extractPdfCataloguePhotos } from "./pdfCatalogImages";
 
 export const MAX_CATALOG_PRODUCTS = 500;
 const normalizeHeader = (value: unknown) => String(value ?? "").trim().toLowerCase().replace(/\s+/g, "_");
@@ -25,6 +26,7 @@ export const workspaceCatalogRow = z.object({
 export type WorkspaceCatalogRow = z.infer<typeof workspaceCatalogRow>;
 export const workspaceCatalogImport = z.object({
   products: z.array(workspaceCatalogRow).min(1).max(MAX_CATALOG_PRODUCTS),
+  fillMissingImages: z.boolean().optional(),
 }).strict();
 export class CatalogInputError extends Error {}
 
@@ -85,7 +87,11 @@ export async function previewWorkspaceCatalog(file: Express.Multer.File) {
   if (!["pdf", "doc", "docx", "txt"].includes(extension)) throw new CatalogInputError("Unsupported file format");
   const text = await extractTextFromFile(file.buffer, file.mimetype);
   if (!text.trim()) throw new CatalogInputError("No readable text found. Scanned documents require a text-based catalogue.");
-  return validateRows(await extractProductsWithAI(text));
+  const result = validateRows(await extractProductsWithAI(text));
+  if (extension === "pdf" && result.products.length) {
+    return { ...result, ...await extractPdfCataloguePhotos(file.buffer, result.products.map(p => p.name)) };
+  }
+  return result;
 }
 
 const identity = (row: { name: string; category?: string | null }) =>
