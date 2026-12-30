@@ -2,6 +2,7 @@ import axios from "axios";
 import { v2 as cloudinary } from "cloudinary";
 import { ENV } from "../config/env";
 import { MAX_CHAT_ATTACHMENT_BYTES } from "./chatAttachmentReference.service";
+import { validPrivateMediaKey as validKey, readR2PrivateMedia, writeR2PrivateMedia, isMissingR2Object } from "./r2MediaStorage.service";
 
 // Separate from public product-upload helpers. Never expose the signed
 // delivery URL to the browser; the conversation endpoint proxies the bytes.
@@ -12,8 +13,7 @@ cloudinary.config({
   secure: true,
 });
 
-const validKey = (key: string) => /^hypnate-private-chat\/[a-f0-9]{64}\.[a-z0-9]{1,8}$/.test(key);
-export const storePrivateChatMedia = (key: string, bytes: Buffer): Promise<void> => {
+const storeCloudinaryPrivateMedia = (key: string, bytes: Buffer): Promise<void> => {
   if (!validKey(key) || !bytes.length || bytes.length > MAX_CHAT_ATTACHMENT_BYTES) {
     return Promise.reject(new Error("Invalid chat attachment"));
   }
@@ -38,7 +38,7 @@ export const storePrivateChatMedia = (key: string, bytes: Buffer): Promise<void>
   });
 };
 
-export async function readPrivateChatMedia(key: string): Promise<Buffer> {
+export async function readCloudinaryPrivateMedia(key: string): Promise<Buffer> {
   if (!validKey(key)) throw new Error("Invalid private attachment key");
   try {
     const url = cloudinary.url(key, {
@@ -57,4 +57,32 @@ export async function readPrivateChatMedia(key: string): Promise<Buffer> {
   } catch {
     throw new Error("Private attachment read failed");
   }
+}
+
+export async function storePrivateChatMedia(key: string, bytes: Buffer): Promise<void> {
+  if (!validKey(key) || !bytes.length || bytes.length > MAX_CHAT_ATTACHMENT_BYTES)
+    throw new Error("Invalid chat attachment");
+  if (ENV.MEDIA_STORAGE_MODE === "cloudinary") return storeCloudinaryPrivateMedia(key, bytes);
+  try {
+    await writeR2PrivateMedia(key, bytes);
+    // Preserve compatibility with the already deployed rollback image while
+    // evaluating R2. A job is not READY until both providers have the bytes.
+    if (ENV.MEDIA_STORAGE_MODE === "r2-mirror") {
+      await storeCloudinaryPrivateMedia(key, bytes);
+    }
+  } catch {
+    throw new Error("Private attachment storage failed");
+  }
+}
+
+export async function readPrivateChatMedia(key: string): Promise<Buffer> {
+  if (!validKey(key)) throw new Error("Invalid private attachment key");
+  if (ENV.MEDIA_STORAGE_MODE !== "cloudinary") {
+    try {
+      return await readR2PrivateMedia(key);
+    } catch (error) {
+      if (!isMissingR2Object(error)) throw new Error("Private attachment read failed");
+    }
+  }
+  return readCloudinaryPrivateMedia(key);
 }
