@@ -112,6 +112,10 @@ test("legacy fallback happens only for missing objects; default mode uses legacy
     S3Client.prototype.send = (async () => { throw mockError("AccessDenied", 403); }) as unknown as typeof original;
     await assert.rejects(readPrivateChatMedia(key));
     assert.equal(reads, 1);
+    ENV.MEDIA_STORAGE_MODE = "r2";
+    S3Client.prototype.send = (async () => { throw mockError("NoSuchKey", 404); }) as unknown as typeof original;
+    await assert.rejects(readPrivateChatMedia(key));
+    assert.equal(reads, 1);
     ENV.MEDIA_STORAGE_MODE = "cloudinary";
     assert.deepEqual(await readPrivateChatMedia(key), jpeg);
     assert.equal(reads, 2);
