@@ -26,15 +26,27 @@ export async function importCatalog(req: AuthRequest, res: Response, next: NextF
   if (!parsed.success) return res.status(400).json({ message: "Invalid catalogue rows. Check names, prices, stock and image URLs." });
   try {
     const rows = parsed.data.products;
-    const count = await prisma.$transaction(async tx => {
+    const counts = await prisma.$transaction(async tx => {
       // Serialize concurrent imports within the same seller; manual Add Product is unchanged.
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(12490211, ${sellerId}::int)`;
       const existing = await tx.product.findMany({
         where: { sellerId, OR: rows.map(row => ({ name: { equals: row.name, mode: "insensitive" as const } })) },
-        select: { name: true, category: true },
+        select: { id: true, name: true, category: true, imageUrl: true },
       });
       const fresh = selectNewCatalogRows(rows, existing);
-      if (!fresh.length) return 0;
+      let updatedImages = 0;
+      if (parsed.data.fillMissingImages) {
+        const unique = selectNewCatalogRows(rows, []);
+        const key = (row: { name: string; category?: string | null }) => JSON.stringify([row.name.trim().toLowerCase(), (row.category ?? "").trim().toLowerCase()]);
+        for (const row of unique) {
+          if (!row.imageUrl) continue;
+          const matches = existing.filter(p => key(p) === key(row));
+          if (matches.length !== 1 || matches[0].imageUrl) continue;
+          const updated = await tx.product.updateMany({ where: { id: matches[0].id, sellerId, OR: [{ imageUrl: null }, { imageUrl: "" }] }, data: { imageUrl: row.imageUrl } });
+          updatedImages += updated.count;
+        }
+      }
+      if (!fresh.length) return { imported: 0, updatedImages };
       const created = await tx.product.createMany({
         data: fresh.map(row => ({
           sellerId, name: row.name, price: row.price, stock: row.stock,
@@ -42,8 +54,8 @@ export async function importCatalog(req: AuthRequest, res: Response, next: NextF
           imageUrl: row.imageUrl || null,
         })),
       });
-      return created.count;
+      return { imported: created.count, updatedImages };
     }, { timeout: 30000 });
-    return res.json({ imported: count, skipped: rows.length - count, total: rows.length });
+    return res.json({ imported: counts.imported, skipped: rows.length - counts.imported - counts.updatedImages, total: rows.length, ...(parsed.data.fillMissingImages ? { updatedImages: counts.updatedImages } : {}) });
   } catch (error) { return next(error); }
 }
