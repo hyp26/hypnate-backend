@@ -36,6 +36,7 @@ const files = [
   "dist/controllers/conversation.controller.db.test.js",
   "dist/middleware/authMiddleware.test.js",
   "dist/services/chatAttachment.test.js",
+  "dist/services/r2MediaStorage.service.test.js",
   "dist/services/messaging/chatMedia.test.js",
   "dist/services/chatAttachment.db.test.js",
   "dist/controllers/channel.controller.telegram.db.test.js",
