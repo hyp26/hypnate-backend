@@ -28,7 +28,13 @@ export const createProduct = async (
       return res.status(400).json({ message: "Seller account not found" });
     }
 
-    const validatedData = productSchema.parse(req.body);
+    const result = productSchema.safeParse(req.body);
+    if (!result.success) {
+      return res.status(400).json({
+        message: "Invalid product details. Check " + [...new Set(result.error.issues.map(issue => String(issue.path[0] ?? "product")))].join(", "),
+      });
+    }
+    const validatedData = result.data;
 
     const {
       name,
@@ -37,6 +43,8 @@ export const createProduct = async (
       price,
       stock,
       imageUrl,
+      mrp,
+      sizes,
     } = validatedData;
 
     const product = await prisma.product.create({
@@ -47,6 +55,8 @@ export const createProduct = async (
         price: Number(price),
         stock: Number(stock ?? 0),
         imageUrl: imageUrl ?? null,
+        mrp: mrp ?? null,
+        sizes: sizes ?? [],
         sellerId,
       },
     });
@@ -165,7 +175,13 @@ export const updateProduct = async (
       return res.status(400).json({ message: "Invalid product ID" });
     }
 
-    const validatedData = productSchema.partial().parse(req.body);
+    const result = productSchema.partial().safeParse(req.body);
+    if (!result.success) {
+      return res.status(400).json({
+        message: "Invalid product details. Check " + [...new Set(result.error.issues.map(issue => String(issue.path[0] ?? "product")))].join(", "),
+      });
+    }
+    const validatedData = result.data;
 
     const updated = await prisma.product.updateMany({
       where: { id, sellerId: authReq.user.sellerId },
