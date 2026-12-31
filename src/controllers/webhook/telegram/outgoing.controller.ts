@@ -3,6 +3,9 @@ import prisma from "../../../prisma/client";
 import { AuthRequest } from "../../../middleware/authMiddleware";
 import { sendTelegramMessage } from "../../../services/messaging/telegram.service";
 import { logger } from "../../../utils/logger";
+import { isSalesPilot } from "../../../services/salesAutomation/config";
+import { pauseSalesAutomationForHuman } from "../../../services/salesAutomation/handover";
+import { resolveConversationAccess } from "../../../services/conversationAccess.service";
 
 export const sendMessage = async (
   req: AuthRequest,
@@ -64,6 +67,16 @@ export const sendMessage = async (
       return res.status(404).json({
         message: "Conversation not found",
       });
+    }
+
+    if (isSalesPilot(sellerId)) {
+      const allowed = await prisma.$transaction(async tx => {
+        const access = await resolveConversationAccess(tx,id,sellerId);
+        if (!access || access.accessType !== "OWNER" || access.conversation.platform !== "TELEGRAM") return false;
+        await pauseSalesAutomationForHuman(tx,id,sellerId);
+        return true;
+      });
+      if (!allowed) return res.status(404).json({message:"Conversation not found"});
     }
 
     const providerResponse =

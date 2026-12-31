@@ -1,4 +1,6 @@
 import { ENV } from "./config/env";
+import { startSalesAutomationWorker } from "./services/salesAutomation/worker";
+import salesAutomationRoutes from "./routes/salesAutomation.routes";
 import { startChatAttachmentWorker } from "./services/chatAttachment.service";
 import { verifyRequestOrigin } from "./middleware/origin.middleware";
 import express from "express";
@@ -253,6 +255,8 @@ app.use(
   "/api/conversations",
   conversationRoutes
 );
+
+app.use("/api/sales-automation", salesAutomationRoutes);
 
 app.use(
   "/api/payments",
@@ -617,7 +621,10 @@ io.on("connection", (socket) => {
 const PORT = ENV.PORT;
 
 httpServer.listen(PORT, "0.0.0.0", () => {
-  if (ENV.NODE_ENV !== "test") startChatAttachmentWorker();
+  if (ENV.NODE_ENV !== "test") {
+    startChatAttachmentWorker();
+    startSalesAutomationWorker(io);
+  }
   logger.info("HTTP server started", {
     port: PORT,
     environment: ENV.NODE_ENV ?? "development",

@@ -13,6 +13,7 @@ import {
   PhoneOwnershipError,
 } from "../services/whatsappOwnership.service";
 import { resolveConversationAccess } from "../services/conversationAccess.service";
+import { pauseSalesAutomationForHuman } from "../services/salesAutomation/handover";
 
 type ConversationListFilters = {
   platform?: string;
@@ -525,8 +526,16 @@ export const sendMessage = async (
 
     const trimmedText = text.trim();
 
+    if (metadata && typeof metadata === "object" &&
+        (Object.prototype.hasOwnProperty.call(metadata, "salesAutomation") ||
+         Object.prototype.hasOwnProperty.call(metadata, "sourceInboundId"))) {
+      return res.status(400).json({ message: "Reserved message metadata" });
+    }
+
     const access = await prisma.$transaction(async (tx) => {
-      return resolveConversationAccess(tx, id, sellerId);
+      const result = await resolveConversationAccess(tx, id, sellerId);
+      if (result) await pauseSalesAutomationForHuman(tx, id, result.ownerSellerId);
+      return result;
     });
 
     if (!access) {
