@@ -69,7 +69,7 @@ export const sendMessage = async (
       });
     }
 
-    if (isSalesPilot(sellerId)) {
+    if (await isSalesPilot(sellerId)) {
       const allowed = await prisma.$transaction(async tx => {
         const access = await resolveConversationAccess(tx,id,sellerId);
         if (!access || access.accessType !== "OWNER" || access.conversation.platform !== "TELEGRAM") return false;
