@@ -29,6 +29,7 @@ if (process.env.NODE_ENV !== "test" ||
 }
 
 const files = [
+  "dist/services/salesAutomation/policy.test.js",
   "dist/services/facebookIntegration.db.test.js",
   "dist/services/instagramIntegration.db.test.js",
   "dist/services/conversationAccess.service.db.test.js",

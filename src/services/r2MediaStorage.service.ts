@@ -114,3 +114,12 @@ export async function uploadR2PublicImage(bytes: Buffer, mime: string, folder: s
   }
   return { secure_url: new URL(key, ENV.R2_PUBLIC_BASE_URL!).href, public_id: key };
 }
+
+/** Only an immutable catalogue image from our configured public R2 bucket. Never fetch seller-supplied arbitrary URLs. */
+export async function readR2CataloguePhoto(key: string) {
+  if (!/^[a-z0-9-]{1,64}\/[a-f0-9-]{36}-[a-f0-9]{16}\.(jpg|png)$/.test(key)) throw new Error("Invalid catalogue photo key");
+  const bytes = await readBounded(ENV.R2_PUBLIC_BUCKET!, key, 5 * 1024 * 1024);
+  const mimeType = key.endsWith(".jpg") ? "image/jpeg" : "image/png";
+  if (!hasValidImageSignature(bytes,mimeType) || !key.includes("-"+createHash("sha256").update(bytes).digest("hex").slice(0,16)+".")) throw new Error("Invalid catalogue photo");
+  return { bytes, mimeType };
+}

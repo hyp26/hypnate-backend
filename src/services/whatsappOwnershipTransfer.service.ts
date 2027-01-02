@@ -1277,6 +1277,8 @@ export const applyTransfer = async (input: {
           data: {
             sellerId: destinationSellerId,
             customerId: newCustomerId,
+            // Assignment never crosses tenant boundaries. New owner must opt in.
+            salesAutomationOverride: "MANUAL",
           },
         });
 

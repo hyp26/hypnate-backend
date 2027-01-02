@@ -160,6 +160,11 @@ model Seller {
   razorpayPlanId         String?
   billingCycle           String?
 
+  // Pilot is disabled by default; explicit merchant opt-in is required.
+  salesAutomationMode String @default("MANUAL")
+  salesAutomationDelayMinutes Int @default(5)
+  salesAutomationEnabledAt DateTime?
+
   paymentGateway   String?
   gatewayKeyId     String?
   gatewayKeySecret String?
@@ -451,6 +456,8 @@ model Conversation {
   lastMessage   String?
   lastMessageAt DateTime?
 
+  salesAutomationOverride String @default("DEFAULT")
+
   assignedToId Int?
   assignedTo   User? @relation("ConversationAssignee", fields: [assignedToId], references: [id])
 
@@ -525,6 +532,7 @@ model Message {
   mediaUrl String?
   attachment MessageAttachment?
 
+  salesAutomationAttemptedAt DateTime?
   externalMessageId String?
   metadata          Json?
 
@@ -543,6 +551,7 @@ model Message {
   @@unique([conversationId, externalMessageId])
   @@index([conversationId])
   @@index([conversationId, createdAt])
+  @@index([salesAutomationAttemptedAt])
 }
 
 

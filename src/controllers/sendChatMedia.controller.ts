@@ -5,6 +5,7 @@ import crypto from "crypto";
 import prisma from "../prisma/client";
 import { getSellerId } from "../services/seller.service";
 import { resolveConversationAccess } from "../services/conversationAccess.service";
+import { pauseSalesAutomationForHuman } from "../services/salesAutomation/handover";
 import { acquireTelegramSellerLock } from "../services/telegramConnectionLock.service";
 import { resolveActiveOwner } from "../services/whatsappOwnership.service";
 import { classifyAttachmentBytes } from "../services/chatAttachment.service";
@@ -50,7 +51,11 @@ export const sendConversationMedia = async (req: Request, res: Response) => {
       return res.status(415).json({ message: "File contents do not match a supported image or MP4 video" });
     }
     const name = safeAttachmentFilename(file.originalname, "attachment." + verified.extension);
-    const first = await prisma.$transaction(tx => resolveConversationAccess(tx, id, sellerId));
+    const first = await prisma.$transaction(async tx => {
+      const result = await resolveConversationAccess(tx, id, sellerId);
+      if (result) await pauseSalesAutomationForHuman(tx, id, result.ownerSellerId);
+      return result;
+    });
     if (!first || !["WHATSAPP", "TELEGRAM", "INSTAGRAM", "FACEBOOK"].includes(first.conversation.platform) || !first.conversation.externalThreadId) {
       return res.status(404).json(unavailable);
     }
