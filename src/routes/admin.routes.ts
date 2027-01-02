@@ -6,6 +6,8 @@ import {
   AdminAuthRequest,
 } from "../middleware/adminAuth.middleware";
 
+import { updateSalesPilot } from "../controllers/admin/adminSalesAutomation.controller";
+
 // Controllers
 import {
   adminLogin,
@@ -188,6 +190,7 @@ router.patch(
  * frontend gating.
  */
 const superAdminOnly = requireAdminRoles("SUPER_ADMIN") as RequestHandler;
+router.patch("/sellers/:id/sales-automation", ...guard, superAdminOnly, adminHandler(updateSalesPilot));
 
 router.post(
   "/sellers/:id/free-access",

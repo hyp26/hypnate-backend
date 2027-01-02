@@ -1,0 +1,7 @@
+# Admin pilot access
+
+Only SUPER_ADMIN may grant or revoke sales automation permission at PATCH /api/admin/sellers/:id/sales-automation with {allowed:boolean}. Permission is independent of paid or free access. A grant never enrolls a seller in automatic messaging; they must select AI or Hybrid in their own settings. Revoke resets the seller to Manual and clears the activation timestamp. Worker authorization and admin mutations serialize on the seller record; an in-flight provider request may finish before revoke completes. The cap remains 20 sellers and 50 attempts per day.
+
+Set SALES_AI_ENABLED=true once in production with the existing GROQ_API_KEY configured, restarting through the release helper. Without the master switch, no automation runs even when permissions are granted. Legacy SALES_AI_PILOT_SELLERS is the initial allowlist only; after the first persisted change, the settings row overrides it (including an empty list). No schema migration required. Revoke permissions from the admin panel; do not edit environment allowlist after the admin row exists. Reverting to the previous image reverts to environment-based permission checks; set SALES_AI_ENABLED=false before reverting if no automated sending is desired.
+
+Verify permission grant/revoke, audit entry, non-super-admin 403, disabled master switch, opt-in, concurrent revoke, seller isolation and real channels before enabling outside internal test accounts.
