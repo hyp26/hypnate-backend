@@ -18,7 +18,7 @@ router.get("/", async (req: AuthRequest, res, next) => {
     if (!sellerId || req.user?.role !== "SELLER") return res.status(403).json({message:"Seller account required"});
     const seller = await prisma.seller.findUnique({where:{id:sellerId},select:sellerFields});
     if (!seller) return res.status(404).json({message:"Seller not found"});
-    return res.json({ available:isSalesPilot(sellerId), mode:seller.salesAutomationMode, delayMinutes:seller.salesAutomationDelayMinutes, dailyLimit:DAILY_ATTEMPTS });
+    return res.json({ available:await isSalesPilot(sellerId), mode:seller.salesAutomationMode, delayMinutes:seller.salesAutomationDelayMinutes, dailyLimit:DAILY_ATTEMPTS });
   } catch (error) { next(error); }
 });
 router.put("/", async (req: AuthRequest, res, next) => {
@@ -27,11 +27,12 @@ router.put("/", async (req: AuthRequest, res, next) => {
     if (!sellerId || req.user?.role !== "SELLER") return res.status(403).json({message:"Seller account required"});
     const parsed = settingsSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({message:"Invalid automation settings"});
-    if (parsed.data.mode !== "MANUAL" && !isSalesPilot(sellerId)) return res.status(403).json({message:"Sales automation is not enabled for this account"});
+    
     const {mode,delayMinutes} = parsed.data;
-    await prisma.$transaction(async tx => {
+    const saved = await prisma.$transaction(async tx => {
       // Serialize settings changes with the worker's final authorization.
       await tx.$queryRaw`SELECT "id" FROM "Seller" WHERE "id" = ${sellerId} FOR UPDATE`;
+      if (mode !== "MANUAL" && !(await isSalesPilot(sellerId,tx))) return false;
       const existing = await tx.seller.findUnique({where:{id:sellerId},select:sellerFields});
       if (!existing) throw new Error("Seller not found");
       await tx.seller.update({where:{id:sellerId},data:{
@@ -39,8 +40,10 @@ router.put("/", async (req: AuthRequest, res, next) => {
         salesAutomationEnabledAt:mode === "MANUAL" ? null : existing.salesAutomationMode === mode
           ? existing.salesAutomationEnabledAt ?? new Date() : new Date(),
       }});
+      return true;
     });
-    return res.json({available:isSalesPilot(sellerId),mode,delayMinutes,dailyLimit:DAILY_ATTEMPTS});
+    if (!saved) return res.status(403).json({message:"Sales automation is not enabled for this account"});
+    return res.json({available:await isSalesPilot(sellerId),mode,delayMinutes,dailyLimit:DAILY_ATTEMPTS});
   } catch (error) { next(error); }
 });
 router.get("/conversations/:id", async (req: AuthRequest,res,next) => {
@@ -52,7 +55,7 @@ router.get("/conversations/:id", async (req: AuthRequest,res,next) => {
       const access=await resolveConversationAccess(tx,id,sellerId);
       if (!access || access.accessType !== "OWNER") return null;
       const seller=await tx.seller.findUnique({where:{id:sellerId},select:sellerFields});
-      return seller ? {available:isSalesPilot(sellerId), mode:seller.salesAutomationMode, override:access.conversation.salesAutomationOverride} : null;
+      return seller ? {available:await isSalesPilot(sellerId,tx), mode:seller.salesAutomationMode, override:access.conversation.salesAutomationOverride} : null;
     });
     if (!data) return res.status(404).json({message:"Conversation not found"});
     return res.json(data);
@@ -66,11 +69,12 @@ router.patch("/conversations/:id", async (req: AuthRequest,res,next) => {
     const result=await prisma.$transaction(async tx=>{
       const access=await resolveConversationAccess(tx,id,sellerId);
       if (!access || access.accessType !== "OWNER") return null;
+      await tx.$queryRaw`SELECT "id" FROM "Seller" WHERE "id" = ${sellerId} FOR UPDATE`;
       const seller=await tx.seller.findUnique({where:{id:sellerId},select:sellerFields});
       if (!seller) return null;
-      if (parsed.data.override!=="MANUAL" && (!isSalesPilot(sellerId)||seller.salesAutomationMode==="MANUAL")) return {blocked:true as const};
+      if (parsed.data.override!=="MANUAL" && (!(await isSalesPilot(sellerId,tx))||seller.salesAutomationMode==="MANUAL")) return {blocked:true as const};
       await tx.conversation.update({where:{id},data:{salesAutomationOverride:parsed.data.override}});
-      return {blocked:false as const,available:isSalesPilot(sellerId),mode:seller.salesAutomationMode,override:parsed.data.override};
+      return {blocked:false as const,available:await isSalesPilot(sellerId,tx),mode:seller.salesAutomationMode,override:parsed.data.override};
     });
     if (!result) return res.status(404).json({message:"Conversation not found"});
     if (result.blocked) return res.status(403).json({message:"Enable AI or Hybrid mode in Settings first"});

@@ -52,3 +52,10 @@ test("explicit human, discount, payment and refund requests require handover",()
   for(const text of ["I want to speak to a human","Can you give a discount?","payment link","refund please","छूट चाहिए"])assert.equal(requiresHuman(text),true);
   assert.equal(requiresHuman("Do you have a blue shirt?"),false);
 });
+
+import { decodePilotSetting } from "./pilotSetting";
+test("persisted pilot permissions reject malformed or oversized lists",()=>{
+  assert.deepEqual(decodePilotSetting({sellerIds:[325,329]}),[325,329]);
+  for(const value of [null,{}, {sellerIds:["325"]},{sellerIds:[325,325]},{sellerIds:[-1]},{sellerIds:Array.from({length:21},(_,i)=>i+1)}]) assert.deepEqual(decodePilotSetting(value),[]);
+  assert.deepEqual(decodePilotSetting({sellerIds:[]}),[]);
+});

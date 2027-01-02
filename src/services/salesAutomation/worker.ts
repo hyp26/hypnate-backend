@@ -20,7 +20,7 @@ import { readR2CataloguePhoto } from "../r2MediaStorage.service";
 import { emitAuthorizedConversationEvents } from "../conversationRealtime.service";
 import { normalizeFeatureFlags, FEATURE_FLAGS_KEY } from "../featureFlags.service";
 import { logger } from "../../utils/logger";
-import { pilotIds, isSalesPilot } from "./config";
+import { pilotIds, isSalesPilot, salesPilotEnabled } from "./config";
 import { canRespond, approvedImageUrl, MAX_INBOUND_AGE_MS, DAILY_ATTEMPTS, renderReply, type ProductFact, type SalesDecision } from "./policy";
 import { decideSalesAction } from "./decision";
 
@@ -31,13 +31,14 @@ async function latest(tx:Prisma.TransactionClient,conversationId:number) {
   return tx.message.findFirst({where:{conversationId,isInternal:false},orderBy:[{createdAt:"desc"},{id:"desc"}]});
 }
 async function authorize(tx:Prisma.TransactionClient,c:Candidate) {
-  if (!isSalesPilot(c.sellerId)) return null;
+  if (!salesPilotEnabled()) return null;
   await tx.$executeRaw`SET LOCAL lock_timeout = '5s'`;
   if (c.platform==="TELEGRAM") await acquireTelegramSellerLock(tx,c.sellerId);
   const access=await resolveConversationAccess(tx,c.conversationId,c.sellerId);
   if (!access || access.accessType!=="OWNER" || access.conversation.platform!==c.platform ||
       access.conversation.status!=="OPEN" || !access.conversation.externalThreadId) return null;
   await tx.$queryRaw`SELECT "id" FROM "Seller" WHERE "id" = ${c.sellerId} FOR UPDATE`;
+  if (!(await isSalesPilot(c.sellerId,tx))) return null;
   const seller=await tx.seller.findUnique({where:{id:c.sellerId},include:{freeAccessGrants:{where:{revokedAt:null},orderBy:{createdAt:"desc"},take:1}}});
   if (!seller || seller.status!=="ACTIVE") return null;
   const plan=getPlanAccess(seller);
@@ -211,11 +212,11 @@ async function processCandidate(c:Candidate,io:unknown){
   }
 }
 export function startSalesAutomationWorker(io:unknown){
-  if(!pilotIds().length)return;
+  if(!salesPilotEnabled())return;
   let running=false;
   const tick=async()=>{
     if(running)return;running=true;
-    try{const ids=pilotIds();if(ids.length)for(const c of await getCandidates(ids)){
+    try{const ids=await pilotIds();if(ids.length)for(const c of await getCandidates(ids)){
       try{await processCandidate(c,io);}catch{logger.warn("AI candidate processing failed");}
     }}catch{logger.warn("AI sales worker scan failed");}finally{running=false;}
   };

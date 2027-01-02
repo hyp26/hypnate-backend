@@ -3,6 +3,7 @@ import prisma from "../../prisma/client";
 import { AdminAuthRequest } from "../../middleware/adminAuth.middleware";
 import { listSellersSchema, updateSellerStatusSchema } from "../../schemas/admin.schemas";
 import { recordAudit } from "../../services/adminAudit.service";
+import { configuredPilotIds, salesPilotEnabled } from "../../services/salesAutomation/config";
 import { getPlanAccess } from "../../services/billing.service";
 
 /* ----------------------------------------------------
@@ -138,6 +139,8 @@ export const listSellers = async (
       where.OR = [
         { businessName: { contains: search, mode: "insensitive" } },
         { users: { some: { email: { contains: search, mode: "insensitive" } } } },
+        { phone: { contains: search, mode: "insensitive" } },
+        ...(/^\d+$/.test(search) && Number(search) <= 2147483647 ? [{id:Number(search)}] : []),
       ];
     }
 
@@ -148,14 +151,11 @@ export const listSellers = async (
       where.trialEndsAt = { gt: new Date() };
     } else if (status === "ACTIVE") {
       where.status = "ACTIVE";
+      where.AND = [{ OR: [{trialEndsAt:null},{trialEndsAt:{lte:new Date()}}] }];
     }
 
     if (plan) {
-      where.OR = [
-        ...(Array.isArray(where.OR) ? (where.OR as unknown[]) : []),
-        { activePlan: plan },
-        { trialPlan: plan },
-      ];
+      where.AND = [...(Array.isArray(where.AND) ? where.AND : []), { OR: [{ activePlan: plan },{trialPlan:plan},{freeAccessGrants:{some:{plan,revokedAt:null,OR:[{expiresAt:null},{expiresAt:{gt:new Date()}}]}}}] }];
     }
 
     const orderBy: Record<string, string> =
@@ -174,6 +174,7 @@ export const listSellers = async (
           businessName: true,
           phone: true,
           status: true,
+          salesAutomationMode: true,
           trialPlan: true,
           trialStartedAt: true,
           trialEndsAt: true,
@@ -243,13 +244,17 @@ export const listSellers = async (
       productsBySeller.map((r) => [r.sellerId, r._count.id])
     );
 
-    const data = sellers.map((seller) =>
-      serializeSeller(seller, {
+    const pilot = await configuredPilotIds();
+    const data = sellers.map((seller) => ({
+      ...serializeSeller(seller, {
         totalRevenue: Math.round(revenueMap.get(seller.id) ?? 0),
         totalOrders: ordersMap.get(seller.id) ?? 0,
         totalProducts: productsMap.get(seller.id) ?? 0,
-      })
-    );
+      }),
+      salesAutomationAllowed: pilot.includes(seller.id),
+      salesAutomationGlobalEnabled: salesPilotEnabled(),
+      salesAutomationMode: seller.salesAutomationMode,
+    }));
 
     if (sort === "revenue_desc") {
       data.sort((a, b) => b.totalRevenue - a.totalRevenue);
